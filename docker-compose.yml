@@ -1,0 +1,20 @@
+name: tellsmith
+services:
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: tellsmith
+      POSTGRES_PASSWORD: local_dev_only_change_me
+      POSTGRES_DB: tellsmith
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - tellsmith_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U tellsmith -d tellsmith"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+volumes:
+  tellsmith_pgdata:

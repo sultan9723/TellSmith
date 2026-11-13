@@ -1,0 +1,9 @@
+# Local secrets and databases
+.env
+**/.env
+!.env.example
+**/__pycache__/
+**/.pytest_cache/
+**/.ruff_cache/
+**/.venv/
+*.py[cod]
