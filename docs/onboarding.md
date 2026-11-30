@@ -19,7 +19,7 @@ Read the root [AGENTS.md](../AGENTS.md), then this index, architecture, and
 current status. On Windows PowerShell:
 
 ```powershell
-docker compose up -d db
+docker compose -f infrastructure/database/docker-compose.yml up -d db
 cd services/api
 py -3 -m venv .venv
 .\.venv\Scripts\Activate.ps1

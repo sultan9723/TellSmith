@@ -38,7 +38,7 @@ failure.
 ## Backup, restore, deployment
 
 No checked-in backup/restore automation, hosted deployment, rollback procedure,
-or production secret manager is implemented or exercised. `docker-compose.yml`
+or production secret manager is implemented or exercised. `infrastructure/database/docker-compose.yml`
 is local development only. Before public deployment add encrypted backups,
 restore drills, HTTPS, rate limiting, secret management, migration rollback
 policy, and LiveKit webhook/revocation handling.

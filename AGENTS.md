@@ -17,7 +17,7 @@
 From the repository root:
 
 ```powershell
-docker compose up -d db
+docker compose -f infrastructure/database/docker-compose.yml up -d db
 cd services/api
 py -3 -m venv .venv
 .\.venv\Scripts\Activate.ps1

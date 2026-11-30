@@ -6,7 +6,7 @@
 From TellSmith repository root:
 
 ```powershell
-docker compose up -d db
+docker compose -f infrastructure/database/docker-compose.yml up -d db
 docker compose ps
 ```
 
