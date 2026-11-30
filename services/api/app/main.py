@@ -5,15 +5,22 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from app.config import get_settings
 from app.db import engine
+from app.routes import router
+from app.live_routes import router as live_router
+from app.agent_routes import router as agent_router
+from app.automation_routes import router as automation_router
+from app.build_routes import router as build_router
 
-app = FastAPI(title="TellSmith API", version="0.1.0")
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=get_settings().allowed_origins,
-    allow_credentials=False,
-    allow_methods=["GET"],
-    allow_headers=["Content-Type"],
-)
+settings = get_settings()
+app = FastAPI(title="TellSmith API", version="0.2.0")
+app.add_middleware(CORSMiddleware, allow_origins=settings.allowed_origins, allow_credentials=True,
+                   allow_methods=["GET", "POST", "PATCH", "DELETE"],
+                   allow_headers=["Content-Type", "X-CSRF-Token", "X-LiveKit-Device-ID", "Idempotency-Key"])
+app.include_router(router)
+app.include_router(live_router)
+app.include_router(agent_router)
+app.include_router(automation_router)
+app.include_router(build_router)
 
 
 @app.get("/api/v1/health/live", tags=["health"])

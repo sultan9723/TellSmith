@@ -1,0 +1,14 @@
+{
+  "version": "text-analysis-eval-v1",
+  "cases": [
+    {"id": "positive-requirement", "source": "Customers must be able to export invoices.", "expected": {"requirements": 1, "decisions": 0, "questions": 0}},
+    {"id": "negative-requirement", "source": "Passwords must not be written to application logs.", "expected": {"requirements": 1, "decisions": 0, "questions": 0}},
+    {"id": "scope-exclusion", "source": "We agreed not to include invitation emails in version one.", "expected": {"requirements": 0, "decisions": 1, "decision_kind": "exclusion", "questions": 0}},
+    {"id": "explicit-deferral", "source": "We explicitly agreed to postpone selecting an analytics vendor until after the pilot.", "expected": {"requirements": 0, "decisions": 1, "decision_kind": "deferred", "questions": 0}},
+    {"id": "unresolved", "source": "The audit-history retention duration remains unresolved.", "expected": {"requirements": 0, "decisions": 0, "questions": 1}},
+    {"id": "negated-agreement", "source": "We have not agreed to exclude email invitations.", "expected": {"requirements": 0, "decisions": 0, "questions": 1}},
+    {"id": "behavioral-delay", "source": "Delay sending notifications until after payment succeeds.", "expected": {"requirements": 1, "decisions": 0, "questions": 0}},
+    {"id": "behavioral-omit", "source": "Omit passwords from application logs.", "expected": {"requirements": 1, "decisions": 0, "questions": 0}},
+    {"id": "unsupported-evidence", "source": "The client requested exports.", "expected": {"requirements": 0, "decisions": 0, "questions": 0, "evidence_valid": false}}
+  ]
+}

@@ -1,4 +1,4 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+This is the TellSmith authenticated Next.js workspace. Follow the repository-level `AGENTS.md` for current startup, API, LiveKit, verification, and completion rules. The remaining scaffold text below is retained for framework references only.
 
 ## Getting Started
 

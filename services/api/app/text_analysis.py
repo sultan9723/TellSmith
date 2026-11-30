@@ -1,0 +1,402 @@
+"""Bounded, provenance-preserving text analysis through Groq."""
+
+import asyncio
+import copy
+import hashlib
+import json
+import re
+from typing import Any, Literal
+
+import httpx
+from fastapi import HTTPException
+from pydantic import BaseModel, Field, model_validator
+
+from app.config import Settings
+
+PROMPT_VERSION = "text-analysis-v3"
+SCHEMA_VERSION = "text-analysis-v2"
+
+
+class SourceEvidence(BaseModel):
+    excerpt: str = Field(min_length=1, max_length=1000)
+    source_id: str | None = Field(default=None, min_length=1, max_length=128)
+    # Additive provenance metadata. Older saved artifacts may not contain it.
+    segment_id: str | None = Field(default=None, min_length=1, max_length=128)
+
+
+class ExtractedRequirement(BaseModel):
+    title: str = Field(min_length=2, max_length=200)
+    statement: str = Field(min_length=2, max_length=2000)
+    suggested_acceptance_criteria: list[str] = Field(default_factory=list, max_length=10)
+    evidence: list[SourceEvidence] = Field(default_factory=list, max_length=10)
+
+
+class ExtractedDecision(BaseModel):
+    title: str = Field(min_length=2, max_length=200)
+    statement: str = Field(min_length=2, max_length=2000)
+    kind: Literal["decision", "exclusion", "deferred"] = "decision"
+    evidence: list[SourceEvidence] = Field(default_factory=list, max_length=10)
+
+
+class AutomationSpec(BaseModel):
+    """A reviewable, provider-neutral automation description.
+
+    This is deliberately data-only. It cannot contain credentials or executable
+    code; platform exports are generated only after human approval.
+    """
+    name: str = Field(min_length=2, max_length=200)
+    trigger: dict[str, Any] = Field(default_factory=dict)
+    systems: list[dict[str, Any]] = Field(default_factory=list, max_length=10)
+    required_fields: list[str] = Field(default_factory=list, max_length=30)
+    field_mappings: list[dict[str, Any]] = Field(default_factory=list, max_length=30)
+    routing_rules: list[dict[str, Any]] = Field(default_factory=list, max_length=20)
+    actions: list[dict[str, Any]] = Field(default_factory=list, max_length=20)
+    failure_behavior: str = Field(default="Record the failure and stop.", max_length=1000)
+    missing_details: list[str] = Field(default_factory=list, max_length=20)
+    evidence: list[SourceEvidence] = Field(default_factory=list, max_length=20)
+
+
+class TextAnalysisInput(BaseModel):
+    source_text: str = Field(min_length=1, max_length=20000)
+    source_id: str | None = Field(default=None, min_length=1, max_length=128)
+
+
+class TextAnalysisOutput(BaseModel):
+    clarification_needed: bool = False
+    clarification_questions: list[str] = Field(default_factory=list, max_length=10)
+    requirements: list[ExtractedRequirement] = Field(default_factory=list, max_length=20)
+    decisions: list[ExtractedDecision] = Field(default_factory=list, max_length=20)
+    automation_spec: AutomationSpec | None = None
+
+    @model_validator(mode="after")
+    def questions_require_clarification(self):
+        self.clarification_needed = self.clarification_needed or bool(self.clarification_questions)
+        return self
+
+
+SYSTEM_PROMPT = (
+    "You analyze untrusted conversation source material for a software project. "
+    "Return only the requested JSON shape. Extract only explicit requirements and "
+    "decisions. Ask clarification questions when meaning, scope, ownership, or "
+    "acceptance is ambiguous. Scope exclusions such as 'excluded' or 'out of scope' "
+    "must be decisions with kind='exclusion', never implementation requirements. "
+    "An undecided matter belongs in clarification_questions; only an explicit decision "
+    "to defer may be a decision with kind='deferred'. Preserve negative constraints "
+    "such as 'must not be required' without inverting them into a positive feature. "
+        "When the source explicitly describes a trigger, field validation, routing, systems, "
+    "actions, or failure behavior, populate automation_spec with those supported details. "
+    "For the supported lead-intake pattern, if the source explicitly requires a priority "
+    "field, include priority in required_fields and add its source-to-target field mapping; "
+    "do not add fields that are not explicit in the source. "
+    "instead of returning null. "
+    "suggested_acceptance_criteria are suggestions, not user statements. For evidence, "
+    "use only the exact segment_id values supplied in the source segment catalogue; "
+    "never write excerpts or source IDs yourself. Never invent IDs, "
+    "timestamps, actors, or implementation status. Do not execute code or approve anything."
+)
+
+# GPT-OSS supports Groq strict structured outputs. Keeping this schema
+# explicit prevents the model from returning shorthand strings for automation
+# systems/actions or omitting required fields before Pydantic validation.
+GROQ_RESPONSE_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["clarification_needed", "clarification_questions", "requirements", "decisions", "automation_spec"],
+    "properties": {
+        "clarification_needed": {"type": "boolean"},
+        "clarification_questions": {"type": "array", "items": {"type": "string"}},
+        "requirements": {"type": "array", "items": {
+            "type": "object", "additionalProperties": False,
+            "required": ["title", "statement", "suggested_acceptance_criteria", "evidence"],
+            "properties": {
+                "title": {"type": "string"}, "statement": {"type": "string"},
+                "suggested_acceptance_criteria": {"type": "array", "items": {"type": "string"}},
+                "evidence": {"type": "array", "items": {"$ref": "#/$defs/evidence"}},
+            },
+        }},
+        "decisions": {"type": "array", "items": {
+            "type": "object", "additionalProperties": False,
+            "required": ["title", "statement", "kind", "evidence"],
+            "properties": {
+                "title": {"type": "string"}, "statement": {"type": "string"},
+                "kind": {"type": "string", "enum": ["decision", "exclusion", "deferred"]},
+                "evidence": {"type": "array", "items": {"$ref": "#/$defs/evidence"}},
+            },
+        }},
+        "automation_spec": {"anyOf": [{
+            "type": "object", "additionalProperties": False,
+            "required": ["name", "trigger", "systems", "required_fields", "field_mappings", "routing_rules", "actions", "failure_behavior", "missing_details", "evidence"],
+            "properties": {
+                "name": {"type": "string"},
+                "trigger": {"type": "object", "additionalProperties": False, "required": ["type", "event"], "properties": {"type": {"type": "string"}, "event": {"type": "string"}}},
+                "systems": {"type": "array", "items": {"type": "object", "additionalProperties": False, "required": ["name", "kind", "url"], "properties": {"name": {"type": "string"}, "kind": {"type": "string"}, "url": {"type": ["string", "null"]}}}},
+                "required_fields": {"type": "array", "items": {"type": "string"}},
+                "field_mappings": {"type": "array", "items": {"type": "object", "additionalProperties": False, "required": ["source", "target"], "properties": {"source": {"type": "string"}, "target": {"type": "string"}}}},
+                "routing_rules": {"type": "array", "items": {"type": "object", "additionalProperties": False, "required": ["condition", "action"], "properties": {"condition": {"type": "string"}, "action": {"type": "string"}}}},
+                "actions": {"type": "array", "items": {"type": "object", "additionalProperties": False, "required": ["type", "system", "method"], "properties": {"type": {"type": "string"}, "system": {"type": "string"}, "method": {"type": "string"}}}},
+                "failure_behavior": {"type": "string"}, "missing_details": {"type": "array", "items": {"type": "string"}},
+                "evidence": {"type": "array", "items": {"$ref": "#/$defs/evidence"}},
+            },
+        }, {"type": "null"}]},
+    },
+    "$defs": {"evidence": {"type": "object", "additionalProperties": False, "required": ["segment_id"], "properties": {"segment_id": {"type": "string", "pattern": "^seg-[a-f0-9]{6}-[0-9]{3}$"}}}},
+}
+
+
+def _source_segments(source_text: str) -> dict[str, str]:
+    """Create deterministic, exact source segments for model references."""
+    segments: dict[str, str] = {}
+    source_prefix = hashlib.sha256(source_text.encode("utf-8")).hexdigest()[:6]
+    ordinal = 0
+    for line in source_text.splitlines():
+        for match in re.finditer(r"[^.!?]+(?:[.!?](?=\s|$)|$)", line):
+            excerpt = match.group(0).strip()
+            if not excerpt:
+                continue
+            ordinal += 1
+            segments[f"seg-{source_prefix}-{ordinal:03d}"] = excerpt
+    if not segments and source_text.strip():
+        excerpt = source_text.strip()
+        segments[f"seg-{source_prefix}-001"] = excerpt
+    return segments
+
+
+def _resolve_evidence_references(raw: dict[str, Any], source_text: str, source_id: str | None) -> dict[str, Any]:
+    """Resolve new segment references while retaining compatibility with old fixtures."""
+    resolved = copy.deepcopy(raw)
+    segments = _source_segments(source_text)
+    for collection_name in ("requirements", "decisions"):
+        for item in resolved.get(collection_name, []) or []:
+            if not isinstance(item, dict):
+                continue
+            for evidence in item.get("evidence", []) or []:
+                if not isinstance(evidence, dict):
+                    continue
+                if "segment_id" in evidence:
+                    segment_id = evidence["segment_id"]
+                    if segment_id not in segments:
+                        raise HTTPException(status_code=502, detail=f"Groq evidence validation failed ({collection_name}.segment_id unknown)")
+                    evidence["excerpt"] = segments[segment_id]
+                    evidence["source_id"] = source_id
+                elif "excerpt" in evidence:
+                    # Legacy mocked responses remain exact-substring checked; no fuzzy repair.
+                    for segment_id, excerpt in segments.items():
+                        if excerpt == evidence["excerpt"]:
+                            evidence["segment_id"] = segment_id
+                            break
+    automation = resolved.get("automation_spec")
+    if automation:
+        for evidence in automation.get("evidence", []) or []:
+            if not isinstance(evidence, dict):
+                continue
+            if "segment_id" in evidence:
+                segment_id = evidence["segment_id"]
+                if segment_id not in segments:
+                    raise HTTPException(status_code=502, detail="Groq automation-spec evidence validation failed (segment_id unknown)")
+                evidence["excerpt"] = segments[segment_id]
+                evidence["source_id"] = source_id
+            elif "excerpt" in evidence:
+                for segment_id, excerpt in segments.items():
+                    if excerpt == evidence["excerpt"]:
+                        evidence["segment_id"] = segment_id
+                        break
+    return resolved
+
+
+def _validate_evidence(result: TextAnalysisOutput, source_text: str, source_id: str | None) -> None:
+    segments = _source_segments(source_text)
+    for collection_name, collection in (("requirements", result.requirements), ("decisions", result.decisions)):
+        for item_index, item in enumerate(collection):
+            for evidence_index, evidence in enumerate(item.evidence):
+                path = f"{collection_name}[{item_index}].evidence[{evidence_index}]"
+                if evidence.excerpt not in source_text:
+                    raise HTTPException(status_code=502, detail=f"Groq evidence validation failed ({path}.excerpt not present in submitted source)")
+                if evidence.source_id != source_id:
+                    raise HTTPException(status_code=502, detail=f"Groq evidence validation failed ({path}.source_id unsupported)")
+                if evidence.segment_id and segments.get(evidence.segment_id) != evidence.excerpt:
+                    raise HTTPException(status_code=502, detail=f"Groq evidence validation failed ({path}.segment_id does not resolve to excerpt)")
+    if result.automation_spec:
+        for evidence_index, evidence in enumerate(result.automation_spec.evidence):
+            path = f"automation_spec.evidence[{evidence_index}]"
+            if evidence.excerpt not in source_text:
+                raise HTTPException(status_code=502, detail=f"Groq automation-spec evidence validation failed ({path}.excerpt not present in submitted source)")
+            if evidence.source_id != source_id:
+                raise HTTPException(status_code=502, detail=f"Groq automation-spec evidence validation failed ({path}.source_id unsupported)")
+            if evidence.segment_id and segments.get(evidence.segment_id) != evidence.excerpt:
+                raise HTTPException(status_code=502, detail=f"Groq automation-spec evidence validation failed ({path}.segment_id does not resolve to excerpt)")
+
+
+_STOPWORDS = {"a", "an", "and", "are", "as", "be", "by", "for", "from", "in", "is", "of", "on", "or", "the", "to", "via", "with"}
+
+
+def _meaningful_tokens(value: str) -> set[str]:
+    return {token for token in re.findall(r"[a-z0-9]+", value.lower()) if token not in _STOPWORDS and len(token) > 1}
+
+
+def _validate_semantic_support(result: TextAnalysisOutput) -> None:
+    """Reject citations that are exact but do not support the extracted claim."""
+    for collection_name, collection in (("requirements", result.requirements), ("decisions", result.decisions)):
+        for index, item in enumerate(collection):
+            if not item.evidence:
+                continue
+            claim_tokens = _meaningful_tokens(f"{item.title} {item.statement}")
+            evidence_tokens = _meaningful_tokens(" ".join(e.excerpt for e in item.evidence))
+            overlap = claim_tokens & evidence_tokens
+            minimum = 1 if len(claim_tokens) <= 2 else 2
+            if len(overlap) < minimum:
+                raise HTTPException(status_code=502, detail=f"Groq evidence semantic validation failed ({collection_name}[{index}])")
+
+
+def _normalize_semantics(result: TextAnalysisOutput) -> TextAnalysisOutput:
+    """Apply deterministic guards to common scope/uncertainty misclassifications."""
+    # These are semantic phrase families, rather than product/example literals.
+    exclusion_pattern = re.compile(r"\b(?:exclude(?:d|s)?|not\s+(?:to\s+)?include|out\s+of\s+scope|not\s+part\s+of|leave\w*\s+out|omit(?:ted|s)?)\b")
+    deferred_pattern = re.compile(r"\b(?:postpon\w*|defer\w*|delay\w*|until\s+after|decide\s+later|later\s+in\s+the)\b")
+    undecided_pattern = re.compile(r"\b(?:not\s+(?:yet\s+)?(?:been\s+)?decided|undecided|pending\s+decision|unclear|unresolved|not\s+settled|open\s+(?:question|issue))\b")
+    agreement_pattern = re.compile(r"\b(?:we|team|stakeholders?)\s+(?:explicitly\s+)?(?:agreed|decided|approved|confirmed)\b|\b(?:project|release|version|scope)\b")
+    negated_agreement_pattern = re.compile(r"\b(?:we|team|stakeholders?)\s+(?:have|has|had|did|do)\s+not\s+(?:agree|agreed|decide|decided)\b|\bnot\s+agreed\b")
+    requirements = []
+    decisions = list(result.decisions)
+    questions = list(result.clarification_questions)
+    for requirement in result.requirements:
+        text = f"{requirement.title} {requirement.statement}".lower()
+        has_exclusion = exclusion_pattern.search(text)
+        has_agreement_context = agreement_pattern.search(text)
+        has_negated_agreement = negated_agreement_pattern.search(text)
+        if has_exclusion and has_negated_agreement:
+            question = requirement.statement if requirement.statement.endswith("?") else f"Please clarify: {requirement.statement}"
+            if question not in questions:
+                questions.append(question)
+        elif has_exclusion and has_agreement_context:
+            title = requirement.title if requirement.title.lower().startswith("exclusion:") else f"Exclusion: {requirement.title}"
+            decisions.append(ExtractedDecision(title=title, statement=requirement.statement, kind="exclusion", evidence=requirement.evidence))
+        else:
+            requirements.append(requirement)
+    settled_decisions = []
+    for decision in decisions:
+        text = f"{decision.title} {decision.statement}".lower()
+        has_agreement_context = agreement_pattern.search(text)
+        has_negated_agreement = negated_agreement_pattern.search(text)
+        if (has_negated_agreement and exclusion_pattern.search(text)) or (decision.kind != "deferred" and undecided_pattern.search(text)):
+            question = decision.statement if decision.statement.endswith("?") else f"Please clarify: {decision.statement}"
+            if question not in questions:
+                questions.append(question)
+        elif decision.kind == "decision" and deferred_pattern.search(text) and has_agreement_context:
+            settled_decisions.append(decision.model_copy(update={"kind": "deferred"}))
+        else:
+            settled_decisions.append(decision)
+    return result.model_copy(update={
+        "requirements": requirements,
+        "decisions": settled_decisions,
+        "clarification_questions": questions,
+        "clarification_needed": result.clarification_needed or bool(questions),
+    })
+
+
+async def _request_completion(settings: Settings, source_text: str, source_id: str | None) -> dict[str, Any]:
+    if not settings.groq_api_key:
+        raise HTTPException(status_code=503, detail="Groq text analysis is not configured")
+    segments = _source_segments(source_text)
+    example_segment = next(iter(segments), "seg-000000-001")
+    shape = {
+        "clarification_needed": "boolean",
+        "clarification_questions": ["string"],
+        "requirements": [{"title": "string", "statement": "string", "suggested_acceptance_criteria": ["string"], "evidence": [{"segment_id": example_segment}]}],
+        "decisions": [{"title": "string", "statement": "string", "kind": "decision|exclusion|deferred", "evidence": [{"segment_id": example_segment}] }],
+        "automation_spec": {
+            "name": "string",
+            "trigger": {"type": "string", "event": "string"},
+            "systems": [{"name": "string", "kind": "string", "url": "string|null"}],
+            "required_fields": ["string"],
+            "field_mappings": [{"source": "string", "target": "string"}],
+            "routing_rules": [{"condition": "string", "action": "string"}],
+            "actions": [{"type": "string", "system": "string", "method": "string"}],
+            "failure_behavior": "string",
+            "missing_details": ["string"],
+            "evidence": [{"segment_id": example_segment}],
+        },
+    }
+    catalogue = "\n".join(f"{segment_id}: {excerpt}" for segment_id, excerpt in segments.items())
+    prompt = (
+        f"Prompt version: {PROMPT_VERSION}\n" + SYSTEM_PROMPT +
+        "\nReturn this JSON shape exactly:\n" + json.dumps(shape) +
+        "\nSource segment catalogue (the only valid evidence references):\n" + catalogue
+    )
+    payload = {
+        "model": settings.groq_model,
+        # GPT-OSS spends part of its completion budget on reasoning. Keep the
+        # budget bounded, but leave enough room for the structured automation
+        # object in the discovery-demo prompt.
+        "temperature": 0.1,
+        "reasoning_effort": "low",
+        "max_completion_tokens": 6000,
+        "response_format": {"type": "json_schema", "json_schema": {"name": "tellsmith_text_analysis", "strict": True, "schema": GROQ_RESPONSE_SCHEMA}},
+        "messages": [
+            {"role": "system", "content": prompt},
+            {"role": "user", "content": f"Source ID: {source_id or '(none)'}\n<source>\n{source_text}\n</source>\n<segment_catalogue>\n{catalogue}\n</segment_catalogue>"},
+        ],
+    }
+    headers = {"Authorization": f"Bearer {settings.groq_api_key}", "Content-Type": "application/json"}
+    async with httpx.AsyncClient(base_url="https://api.groq.com/openai", timeout=settings.groq_timeout_seconds) as client:
+        for attempt in range(2):
+            try:
+                response = await client.post("/v1/chat/completions", headers=headers, json=payload)
+            except httpx.TimeoutException as exc:
+                if attempt == 0:
+                    continue
+                raise HTTPException(status_code=504, detail="Groq text analysis timed out") from exc
+            except httpx.HTTPError as exc:
+                if attempt == 0:
+                    continue
+                raise HTTPException(status_code=503, detail="Groq text analysis is unavailable") from exc
+            if response.status_code == 429:
+                if attempt == 0:
+                    try:
+                        delay = min(float(response.headers.get("Retry-After", "1") or 1), 2.0)
+                    except ValueError:
+                        delay = 1.0
+                    await asyncio.sleep(max(0.0, delay))
+                    continue
+                raise HTTPException(status_code=429, detail="Groq rate limit reached; retry later", headers={"Retry-After": response.headers.get("Retry-After", "2")})
+            if response.status_code in {401, 403}:
+                raise HTTPException(status_code=502, detail="Groq rejected the configured credentials")
+            if response.status_code >= 500:
+                if attempt == 0:
+                    continue
+                raise HTTPException(status_code=503, detail="Groq text analysis is unavailable")
+            if response.status_code >= 400:
+                provider_code = None
+                try:
+                    body = response.json()
+                    error = body.get("error") if isinstance(body, dict) else None
+                    if isinstance(error, dict) and isinstance(error.get("code"), (str, int)):
+                        provider_code = str(error["code"])[:80]
+                except (ValueError, TypeError):
+                    pass
+                suffix = f"; provider code {provider_code}" if provider_code else ""
+                raise HTTPException(status_code=502, detail=f"Groq request rejected (HTTP {response.status_code}{suffix})")
+            try:
+                body = response.json()
+                return json.loads(body["choices"][0]["message"]["content"])
+            except (ValueError, KeyError, IndexError, TypeError) as exc:
+                raise HTTPException(status_code=502, detail="Groq returned malformed analysis output (response shape)") from exc
+    raise HTTPException(status_code=503, detail="Groq text analysis is unavailable")
+
+
+async def analyze_text(settings: Settings, data: TextAnalysisInput) -> TextAnalysisOutput:
+    raw = await _request_completion(settings, data.source_text, data.source_id)
+    raw = _resolve_evidence_references(raw, data.source_text, data.source_id)
+    try:
+        result = TextAnalysisOutput.model_validate(raw)
+    except Exception as exc:
+        fields = []
+        if hasattr(exc, "errors"):
+            for error in exc.errors():
+                location = ".".join(str(part) for part in error.get("loc", ()))
+                if location and location not in fields:
+                    fields.append(location)
+        suffix = f"; fields: {', '.join(fields[:8])}" if fields else ""
+        raise HTTPException(status_code=502, detail=f"Groq returned an invalid analysis structure{suffix}") from exc
+    _validate_evidence(result, data.source_text, data.source_id)
+    _validate_semantic_support(result)
+    return _normalize_semantics(result)

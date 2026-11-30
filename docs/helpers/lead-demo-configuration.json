@@ -1,0 +1,93 @@
+{
+  "automation_pattern": "lead_validation_routing",
+  "name": "Synthetic lead routing solution",
+  "trigger": {
+    "type": "webhook",
+    "method": "POST"
+  },
+  "systems": [
+    {
+      "name": "mock-crm",
+      "kind": "crm",
+      "url": "http://mock-crm:8080/v1/updates"
+    }
+  ],
+  "required_fields": [
+    "name",
+    "email",
+    "region"
+  ],
+  "field_mappings": [
+    {
+      "source": "name",
+      "target": "name"
+    },
+    {
+      "source": "email",
+      "target": "email"
+    },
+    {
+      "source": "region",
+      "target": "region"
+    }
+  ],
+  "routing_rules": [
+    {
+      "condition": "region == \"NA\"",
+      "action": "route to north-america"
+    }
+  ],
+  "actions": [
+    {
+      "type": "http_post",
+      "method": "POST",
+      "system": "mock-crm"
+    }
+  ],
+  "failure_behavior": "Reject missing name/email/region and unsupported regions before CRM contact. Accept only HTTP 202 with a non-empty receipt_id. HTTP 503 and any other status, including 201, are visible failures. No automatic retry or real customer messages.",
+  "acceptance_criteria": [
+    "A valid NA lead reaches the mock CRM with name/email/region mapped and records its HTTP 202 receipt.",
+    "Missing email is rejected before any CRM request.",
+    "EU is rejected before any CRM request.",
+    "HTTP 503 produces an observable failure.",
+    "HTTP 201 is rejected."
+  ],
+  "evidence": [
+    {
+      "source_id": "synthetic-lead-demo-v2",
+      "line_id": "lead-demo-v2-02",
+      "excerpt": "I propose a synthetic lead-validation and routing solution using an inbound POST webhook and the isolated mock CRM."
+    },
+    {
+      "source_id": "synthetic-lead-demo-v2",
+      "line_id": "lead-demo-v2-03",
+      "excerpt": "Require non-empty name, email, and region fields and reject missing fields before any CRM request."
+    },
+    {
+      "source_id": "synthetic-lead-demo-v2",
+      "line_id": "lead-demo-v2-04",
+      "excerpt": "Route NA leads to north-america and reject all unsupported regions, including EU, before any CRM request."
+    },
+    {
+      "source_id": "synthetic-lead-demo-v2",
+      "line_id": "lead-demo-v2-05",
+      "excerpt": "POST the validated lead to the mock CRM endpoint http://mock-crm:8080/v1/updates."
+    },
+    {
+      "source_id": "synthetic-lead-demo-v2",
+      "line_id": "lead-demo-v2-06",
+      "excerpt": "Map incoming name to CRM name, email to CRM email, and region to CRM region."
+    },
+    {
+      "source_id": "synthetic-lead-demo-v2",
+      "line_id": "lead-demo-v2-07",
+      "excerpt": "Accept only HTTP 202 with a non-empty receipt_id from the mock CRM and record that receipt; reject any other status, including HTTP 201."
+    },
+    {
+      "source_id": "synthetic-lead-demo-v2",
+      "line_id": "lead-demo-v2-08",
+      "excerpt": "A downstream HTTP 503 must produce an observable failure and must never be reported as success; do not retry automatically or send real customer messages."
+    }
+  ],
+  "missing_details": []
+}
