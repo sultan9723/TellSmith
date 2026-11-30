@@ -7,3 +7,18 @@
 **/.ruff_cache/
 **/.venv/
 *.py[cod]
+**/test-results/
+**/playwright-report/
+**/.next-e2e/
+services/agent/models/
+
+# Environment variants (only the example is committed)
+.env.*
+!.env.example
+
+# Logs and local run output
+*.log
+**/test-results*/
+
+# Local, never-committed archive (old verification logs, scratch)
+.local/
