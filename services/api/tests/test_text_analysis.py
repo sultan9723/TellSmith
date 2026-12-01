@@ -32,7 +32,8 @@ def test_semantic_failure_retains_safe_stage_and_path():
 
 
 @pytest.mark.anyio
-async def test_retry_preserves_scope_kind_and_failed_parent(monkeypatch):
+@pytest.mark.parametrize("stale_failed_pointer", [False, True])
+async def test_retry_preserves_scope_kind_and_failed_parent(monkeypatch, stale_failed_pointer):
     import uuid
     from types import SimpleNamespace
     from unittest.mock import MagicMock
@@ -47,7 +48,7 @@ async def test_retry_preserves_scope_kind_and_failed_parent(monkeypatch):
     monkeypatch.setattr(agent_routes, "require_membership", lambda *_: SimpleNamespace(role="owner"))
     monkeypatch.setattr(agent_routes, "get_settings", settings)
     db = MagicMock()
-    scope_state = SimpleNamespace(active_run_id=None)
+    scope_state = SimpleNamespace(active_run_id=previous.id if stale_failed_pointer else None)
     db.scalar.side_effect = [None, scope_state]
     async def process(run_id, **_):
         run = db.add.call_args.args[0]

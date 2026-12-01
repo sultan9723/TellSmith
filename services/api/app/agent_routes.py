@@ -137,7 +137,9 @@ async def retry_analysis_run(run_id: uuid.UUID, context: CsrfProtectedSession, d
     if previous.run_kind == "scope":
         scope_state = db.scalar(select(ScopeExtractionState).where(
             ScopeExtractionState.session_id == previous.live_session_id).with_for_update())
-        if scope_state is None or scope_state.active_run_id:
+        # Older failures retained their active pointer. Only the exact failed
+        # parent can be replaced; a different run may still own extraction.
+        if scope_state is None or scope_state.active_run_id not in {None, previous.id}:
             raise HTTPException(409, "Scope extraction is already active or its session state is unavailable")
     run = TextAnalysisRun(id=uuid.uuid4(), organization_id=previous.organization_id, project_id=previous.project_id,
         live_session_id=previous.live_session_id, requested_by_user_id=context.user.id, idempotency_key=key,
@@ -146,9 +148,12 @@ async def retry_analysis_run(run_id: uuid.UUID, context: CsrfProtectedSession, d
         run_kind=previous.run_kind,
         status="queued", max_attempts=MAX_ATTEMPTS, updated_at=datetime.now(timezone.utc))
     db.add(run)
-    if scope_state is not None:
-        scope_state.active_run_id = run.id
     try:
+        # Persist the FK target before updating the extraction-state pointer.
+        # Both writes remain in this transaction and roll back together.
+        db.flush()
+        if scope_state is not None:
+            scope_state.active_run_id = run.id
         db.commit()
     except IntegrityError as exc:
         db.rollback()
