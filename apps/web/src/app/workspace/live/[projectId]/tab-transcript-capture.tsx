@@ -181,13 +181,13 @@ export function TabTranscriptCapture({ sessionId, active, onLine }: {
   }, [isMicrophoneEnabled, postUtterance, sessionId, stop]);
 
   return (
-    <div className="stack">
-      <button type="button" onClick={() => (running ? stop("Capture stopped.") : void start())} disabled={!running && !active}>
+    <div className="stack" style={{ gap: 6 }}>
+      <button type="button" className="btn btn-secondary btn-sm" style={{ alignSelf: "flex-start" }} onClick={() => (running ? stop("Capture stopped.") : void start())} disabled={!running && !active}>
         {running ? "Stop tab capture" : "Start tab capture"}
       </button>
-      <p role="status" data-testid="speech-status">{message}</p>
+      <p role="status" data-testid="speech-status" className="btn-hint">{message}</p>
       {running && !isMicrophoneEnabled && (
-        <p className="muted">Your microphone is muted, so your voice is not being transcribed. Tab audio still is.</p>
+        <p className="btn-hint">Your microphone is muted, so your voice is not being transcribed. Tab audio still is.</p>
       )}
     </div>
   );

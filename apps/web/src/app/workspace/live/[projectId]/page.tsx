@@ -1,16 +1,21 @@
 "use client";
 
-import { use, useCallback, useEffect, useRef, useState } from "react";
+import { use, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { LiveKitRoom, RoomAudioRenderer, VideoTrack, useTracks, useParticipants, useLocalParticipant, useConnectionState } from "@livekit/components-react";
 import { Track } from "livekit-client";
 import { ApiError, AnalysisRun, Artifact, AutomationAppPreview, AutomationBuild, AutomationPreviewChangeRequest, AutomationPreviewRun, AutomationSpec, DevelopmentTask, LiveJoin, LiveSession, ScopeItem, TranscriptLine, TextAnalysis, apiBaseUrl, request, analysisRun, analysisRuns, artifactDetail, artifacts, analyzeText, approveArtifact, automationExport, executeAutomation, cancelAnalysisRun, confirmTaskCriteria, createArtifact, createDevelopmentTask, createLiveSession, developmentTasks, joinLiveSession, leaveLiveSession, retryAnalysisRun, taskDetail, taskHandoff, bindEngineer, scopeItems, transcriptLines, lockScopeItem, rejectScopeItem, reproposeScopeItem, extractScope, updateScopeItem, createAutomationBuild, automationBuild as getAutomationBuild, automationPreviewRuns, createAutomationPreview, automationAppPreviews, previewChangeRequests, createPreviewChangeRequest, applyPreviewChange } from "@/lib/api";
-  import { mergeAnalysisRuns, upsertAnalysisRun } from "@/lib/analysis-history";
+import { mergeAnalysisRuns, upsertAnalysisRun } from "@/lib/analysis-history";
 import { normalizePreviewFields } from "@/lib/preview-versions";
 import { previewOutcome } from "@/lib/preview-outcome";
-import { TabTranscriptCapture } from "./tab-transcript-capture";
 import { summarizeEvents, unresolvedEvidence } from "@/lib/activity-feed";
-
+import { TabTranscriptCapture } from "./tab-transcript-capture";
+import { BusyLabel, EmptyState, ErrorNotice, StatusBadge } from "@/components/ui/primitives";
+import { IconCheck, IconList, IconLock, IconMic, IconNote, IconX, LogoMark } from "@/components/ui/icons";
+import {
+  DiagRow, DiagnosticsDrawer, FlowPreview, Readiness, ReqTabs, RequirementCard, TranscriptGroups, revealLine,
+  type FlowStep, type QuoteView, type TranscriptGroupView,
+} from "@/components/workspace/parts";
 
 function createDeviceId(): string {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") return crypto.randomUUID().replaceAll("-", "");
@@ -48,6 +53,35 @@ function resolveAutomationSystem(spec: AutomationSpec, reference: unknown): Reco
   return spec.systems.find(system => typeof system.name === "string" && system.name.toLowerCase() === reference.toLowerCase());
 }
 
+const humanize = (value: string) => {
+  const text = value.replace(/[_-]+/g, " ").trim();
+  return text ? text.charAt(0).toUpperCase() + text.slice(1) : value;
+};
+
+/** Plain-language error text. Never shows status codes or internal identifiers. */
+function friendlyError(e: unknown, fallback: string): string {
+  if (e instanceof ApiError) {
+    if (e.status === 401) return "Your session has ended. Log in again to continue.";
+    if (e.status === 403 || e.status === 404) return "You don’t have access to this project, or it no longer exists.";
+    if (e.status === 409) return e.message || "Someone else changed this at the same time. Refresh and try again.";
+    if (e.status >= 500) return "TellSmith couldn’t finish that just now. Try again in a moment.";
+    return e.message || fallback;
+  }
+  if (e instanceof TypeError) return "Can’t reach TellSmith right now. Check your connection.";
+  return e instanceof Error ? e.message : fallback;
+}
+
+const SESSION_LABEL: Record<LiveSession["status"], string> = { created: "not started", active: "live", ended: "ended", failed: "stopped unexpectedly" };
+const BUILD_LABEL: Record<AutomationBuild["status"], string> = {
+  queued: "Build queued", importing: "Building…", testing: "Testing the build…", succeeded: "Build succeeded",
+  failed: "Build failed", cancelled: "Build cancelled", outdated: "Build out of date",
+};
+const RUN_LABEL: Record<AutomationPreviewRun["status"], string> = { queued: "Queued", running: "Running", succeeded: "Finished", failed: "Failed", outdated: "Out of date" };
+const ANALYSIS_LABEL: Record<AnalysisRun["status"], string> = { queued: "queued", running: "in progress", succeeded: "finished", failed: "failed", cancelled: "cancelled" };
+const KIND_LABEL: Record<ScopeItem["kind"], string> = { problem: "Problem", proposal: "Proposal", question: "Open question" };
+
+type Tab = "proposed" | "evidence" | "locked" | "approved";
+
 function MeetingControls({ leave }: { leave: () => void }) {
   const { localParticipant, isMicrophoneEnabled, isCameraEnabled, isScreenShareEnabled } = useLocalParticipant();
   const participants = useParticipants();
@@ -55,22 +89,40 @@ function MeetingControls({ leave }: { leave: () => void }) {
   const connection = useConnectionState();
   const [error, setError] = useState("");
   async function device(action: () => Promise<unknown>) {
-    try { setError(""); await action(); } catch (e) { setError(e instanceof Error ? e.message : "Device access failed."); }
+    try { setError(""); await action(); } catch (e) { setError(e instanceof Error ? e.message : "Your browser blocked access to that device."); }
   }
-  return <>
-    <p role="status" data-testid="connection">{connection}</p>
-    <RoomAudioRenderer />
-    <div className="controls">
-      <button onClick={() => device(() => localParticipant.setMicrophoneEnabled(!isMicrophoneEnabled))}>{isMicrophoneEnabled ? "Mute microphone" : "Enable microphone"}</button>
-      <button onClick={() => device(() => localParticipant.setCameraEnabled(!isCameraEnabled))}>{isCameraEnabled ? "Stop camera" : "Enable camera"}</button>
-      <button onClick={() => device(() => localParticipant.setScreenShareEnabled(!isScreenShareEnabled))}>{isScreenShareEnabled ? "Stop sharing" : "Share screen"}</button>
-      <button className="secondary" onClick={leave}>Leave meeting</button>
+  return (
+    <div className="stack" style={{ gap: 10 }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+        <span className="cap">Connection</span>
+        <span className="badge badge-outline" style={{ textTransform: "capitalize" }}><span className={`dot ${connection === "connected" ? "dot-ok" : "dot-warn"}`} /><span role="status" data-testid="connection">{connection}</span></span>
+      </div>
+      <RoomAudioRenderer />
+      <div className="card-actions">
+        <button type="button" className="btn btn-secondary btn-sm" onClick={() => device(() => localParticipant.setMicrophoneEnabled(!isMicrophoneEnabled))}>{isMicrophoneEnabled ? "Mute microphone" : "Enable microphone"}</button>
+        <button type="button" className="btn btn-secondary btn-sm" onClick={() => device(() => localParticipant.setCameraEnabled(!isCameraEnabled))}>{isCameraEnabled ? "Stop camera" : "Enable camera"}</button>
+        <button type="button" className="btn btn-secondary btn-sm" onClick={() => device(() => localParticipant.setScreenShareEnabled(!isScreenShareEnabled))}>{isScreenShareEnabled ? "Stop sharing" : "Share screen"}</button>
+        <button type="button" className="btn btn-ghost btn-sm" onClick={leave}>Leave meeting</button>
+      </div>
+      {error && <p role="alert" className="inline-error">{error}</p>}
+      <div>
+        <span className="cap">On the call ({participants.length})</span>
+        <ul data-testid="participants" style={{ listStyle: "none", margin: "6px 0 0", padding: 0, display: "flex", flexDirection: "column", gap: 4 }}>
+          {participants.map(p => <li key={p.identity} className="t-small">{p.name || (p.isLocal ? "You" : "Guest")}{p.isLocal ? " (you)" : ""}</li>)}
+        </ul>
+      </div>
+      {tracks.length > 0 && (
+        <div className="media-grid">
+          {tracks.map(track => (
+            <figure key={`${track.participant.identity}-${track.source}`}>
+              <VideoTrack trackRef={track} />
+              <figcaption>{track.participant.name || (track.participant.isLocal ? "You" : "Guest")} · {track.source === Track.Source.ScreenShare ? "Screen" : "Camera"}</figcaption>
+            </figure>
+          ))}
+        </div>
+      )}
     </div>
-    {error && <p role="alert" className="error">{error}</p>}
-    <h3>Participants ({participants.length})</h3>
-    <ul data-testid="participants">{participants.map(p => <li key={p.identity}>{p.identity}{p.isLocal ? " (you)" : ""}</li>)}</ul>
-    <div className="media-grid">{tracks.map(track => <figure key={`${track.participant.identity}-${track.source}`}><VideoTrack trackRef={track} /><figcaption>{track.participant.identity} · {track.source}</figcaption></figure>)}</div>
-  </>;
+  );
 }
 
 export default function LiveWorkspace({ params }: { params: Promise<{ projectId: string }> }) {
@@ -131,14 +183,20 @@ export default function LiveWorkspace({ params }: { params: Promise<{ projectId:
   const [automationLead, setAutomationLead] = useState('{"name":"Ada Lovelace","email":"ada@example.com","region":"NA"}');
   const [automationResult, setAutomationResult] = useState<Record<string, unknown> | null>(null);
   const [automationError, setAutomationError] = useState("");
-  const report = (e: unknown) => setError(e instanceof Error ? e.message : "Request failed.");
-  const voiceReport = (e: unknown) => setVoiceError(e instanceof Error ? e.message : "Voice connection failed.");
+  // Presentation state
+  const [tab, setTab] = useState<Tab>("proposed");
+  const [activeLine, setActiveLine] = useState<string | null>(null);
+  const [notesOpen, setNotesOpen] = useState(false);
+  const [showDropped, setShowDropped] = useState(false);
+
+  const report = (e: unknown) => setError(friendlyError(e, "Something went wrong. Try again."));
+  const voiceReport = (e: unknown) => setVoiceError(friendlyError(e, "Couldn’t connect to the call."));
   const handleDisconnected = (reason?: unknown) => {
     const detail = reason instanceof Error ? reason.message : String(reason ?? "");
     if (!closingRoom && detail.toUpperCase().includes("DUPLICATE_IDENTITY")) {
-      setVoiceError("This browser connection was replaced by another connection. Rejoin to continue.");
+      setVoiceError("You joined this call from another tab or device, so this one was disconnected. Rejoin to continue here.");
     } else if (!closingRoom && detail) {
-      setVoiceError(`Meeting disconnected: ${detail}`);
+      setVoiceError("You were disconnected from the call. Rejoin to continue.");
     }
     setJoin(null);
     setClosingRoom(false);
@@ -263,13 +321,20 @@ export default function LiveWorkspace({ params }: { params: Promise<{ projectId:
     timer = setTimeout(poll, 500);
     return () => { cancelled = true; clearTimeout(timer); };
   }, [activeRunId, activeRunStatus, selectedId]);
+  useEffect(() => {
+    if (!notesOpen) return;
+    const onKey = (event: KeyboardEvent) => { if (event.key === "Escape") setNotesOpen(false); };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [notesOpen]);
+
   async function action(fn: () => Promise<void>) { setBusy(true); setError(""); try { await fn(); } catch (e) { report(e); } finally { setBusy(false); } }
   async function voiceAction(fn: () => Promise<void>) { setBusy(true); setVoiceError(""); try { await fn(); } catch (e) { voiceReport(e); } finally { setBusy(false); } }
   async function analyze() {
     if (!selected) return;
     const sessionId = selected.id;
     setAnalysisBusy(true); setError(""); setAnalysis(null);
-    try { const run = await analyzeText(sessionId, sourceText, sourceId); if (selectedIdRef.current !== sessionId) return; setAnalysisRunState(run); setAnalysisHistory(old => upsertAnalysisRun(old, run)); if (run.result) setAnalysis(run.result); else if (run.status === "failed") report(run.error_message ?? "Text analysis failed."); }
+    try { const run = await analyzeText(sessionId, sourceText, sourceId); if (selectedIdRef.current !== sessionId) return; setAnalysisRunState(run); setAnalysisHistory(old => upsertAnalysisRun(old, run)); if (run.result) setAnalysis(run.result); else if (run.status === "failed") report(new Error("Drafting from these notes didn’t finish. Try again.")); }
     catch (e) { report(e); }
     finally { setAnalysisBusy(false); }
   }
@@ -284,9 +349,9 @@ export default function LiveWorkspace({ params }: { params: Promise<{ projectId:
     } catch (e) { report(e); }
   }
   async function selectArtifact(id: string) {
-    setArtifactBusy(true); setArtifactError("");
-    try { setSelectedArtifact(await artifactDetail(id)); }
-    catch (e) { setArtifactError(e instanceof Error ? e.message : "Could not load artifact details."); }
+    setArtifactBusy(true); setArtifactError(""); setTab("approved");
+    try { setSelectedArtifact(await artifactDetail(id)); setAutomationExportText(""); setAutomationExportPayload(null); setAutomationResult(null); }
+    catch (e) { setArtifactError(friendlyError(e, "Couldn’t open this record.")); }
     finally { setArtifactBusy(false); }
   }
   async function approveSelectedArtifact() {
@@ -296,32 +361,32 @@ export default function LiveWorkspace({ params }: { params: Promise<{ projectId:
       const approved = await approveArtifact(selectedArtifact.id);
       setSelectedArtifact(approved);
       setItems(old => old.map(item => item.id === approved.id ? approved : item));
-    } catch (e) { setArtifactError(e instanceof Error ? e.message : "Approval failed."); }
+    } catch (e) { setArtifactError(friendlyError(e, "Approval didn’t go through.")); }
     finally { setArtifactBusy(false); }
   }
   async function createTaskFromArtifact() {
     if (!selectedArtifact) return;
     setArtifactBusy(true); setArtifactError("");
     try { const task = await createDevelopmentTask(selectedArtifact.id); setTasks(old => [task, ...old.filter(item => item.id !== task.id)]); setSelectedTask(task); }
-    catch (e) { setArtifactError(e instanceof Error ? e.message : "Could not create development task."); }
+    catch (e) { setArtifactError(friendlyError(e, "Couldn’t create the handoff task.")); }
     finally { setArtifactBusy(false); }
   }
   async function selectTask(id: string) {
     setTaskError("");
     try { setSelectedTask(await taskDetail(id)); setTaskHandoffText(""); }
-    catch (e) { setTaskError(e instanceof Error ? e.message : "Could not load task details."); }
+    catch (e) { setTaskError(friendlyError(e, "Couldn’t open this task.")); }
   }
   async function confirmCriteria() {
     if (!selectedTask) return;
     const criteria = taskCriteria.split("\n").map(value => value.trim()).filter(Boolean);
-    if (!criteria.length) { setTaskError("Enter at least one confirmed acceptance criterion."); return; }
+    if (!criteria.length) { setTaskError("Enter at least one acceptance criterion, one per line."); return; }
     try { const task = await confirmTaskCriteria(selectedTask.id, criteria); setSelectedTask(task); setTasks(old => old.map(item => item.id === task.id ? task : item)); setTaskCriteria(""); }
-    catch (e) { setTaskError(e instanceof Error ? e.message : "Could not confirm criteria."); }
+    catch (e) { setTaskError(friendlyError(e, "Couldn’t save the criteria.")); }
   }
   async function loadHandoff() {
     if (!selectedTask) return;
     try { setTaskHandoffText((await taskHandoff(selectedTask.id)).markdown); }
-    catch (e) { setTaskError(e instanceof Error ? e.message : "Task is not ready for handoff."); }
+    catch (e) { setTaskError(friendlyError(e, "This task isn’t ready for handoff yet.")); }
   }
   async function loadAutomationExport() {
     if (!selectedArtifact) return;
@@ -331,7 +396,7 @@ export default function LiveWorkspace({ params }: { params: Promise<{ projectId:
       setAutomationExportPayload(exported.workflow);
       setAutomationExportText(JSON.stringify(exported.workflow, null, 2));
     }
-    catch (e) { setAutomationError(e instanceof Error ? e.message : "Automation export is not ready."); }
+    catch (e) { setAutomationError(friendlyError(e, "The workflow file isn’t ready yet.")); }
   }
   async function runAutomation() {
     if (!selectedArtifact) return;
@@ -339,7 +404,7 @@ export default function LiveWorkspace({ params }: { params: Promise<{ projectId:
     try {
       const lead = JSON.parse(automationLead) as Record<string, unknown>;
       setAutomationResult(await executeAutomation(selectedArtifact.id, lead));
-    } catch (e) { setAutomationError(e instanceof Error ? e.message : "Controlled execution failed."); }
+    } catch (e) { setAutomationError(e instanceof SyntaxError ? "The sample isn’t valid JSON." : friendlyError(e, "The sample run didn’t finish.")); }
   }
   async function copyHandoff() { if (taskHandoffText) await navigator.clipboard.writeText(taskHandoffText); }
   function downloadHandoff() { if (!taskHandoffText || !selectedTask) return; const url = URL.createObjectURL(new Blob([taskHandoffText], { type: "text/markdown" })); const link = document.createElement("a"); link.href = url; link.download = `tellsmith-task-${selectedTask.id}.md`; link.click(); URL.revokeObjectURL(url); }
@@ -348,7 +413,7 @@ export default function LiveWorkspace({ params }: { params: Promise<{ projectId:
     const url = URL.createObjectURL(new Blob([JSON.stringify(automationExportPayload, null, 2)], { type: "application/json" }));
     const link = document.createElement("a");
     link.href = url;
-    link.download = `tellsmith-n8n-${selectedArtifact.id}.json`;
+    link.download = `tellsmith-workflow-${selectedArtifact.id}.json`;
     link.click();
     setTimeout(() => URL.revokeObjectURL(url), 0);
   }
@@ -359,30 +424,30 @@ export default function LiveWorkspace({ params }: { params: Promise<{ projectId:
     try {
       if (join) setSelected(await bindEngineer(selected.id, join.participant_id));
       else if (externalParticipantId.trim()) setSelected(await request<LiveSession>(`/live-sessions/${selected.id}/engineer-binding`, { method: "POST", body: JSON.stringify({ external_participant_id: externalParticipantId.trim() }) }, true));
-      else throw new Error("Enter the meeting engineer participant ID.");
+      else throw new Error("Enter the name you’re using on the call.");
     }
-    catch (e) { setScopeError(e instanceof Error ? e.message : "Could not bind engineer participant."); }
+    catch (e) { setScopeError(friendlyError(e, "Couldn’t mark you as the engineer.")); }
   }
   async function runScopeExtraction() {
     if (!selected) return;
     setScopeError("");
     try { await extractScope(selected.id); setScope(await scopeItems(selected.id)); }
-    catch (e) { setScopeError(e instanceof Error ? e.message : "Transcript extraction failed."); }
+    catch (e) { setScopeError(friendlyError(e, "Drafting from the transcript didn’t finish.")); }
   }
   async function scopeAction(item: ScopeItem, operation: (id: string) => Promise<ScopeItem>) {
     setScopeError("");
     try { const updated = await operation(item.id); setScope(old => old.map(row => row.id === updated.id ? updated : row)); }
-    catch (e) { setScopeError(e instanceof Error ? e.message : "Scope update failed."); }
+    catch (e) { setScopeError(friendlyError(e, "That change didn’t save.")); }
   }
   async function saveScopeEdit(item: ScopeItem) {
     setScopeError("");
     try {
       let configuration: Record<string, unknown>;
-      try { configuration = JSON.parse(editingScopeConfiguration) as Record<string, unknown>; } catch { throw new Error("Configuration must be valid JSON."); }
+      try { configuration = JSON.parse(editingScopeConfiguration) as Record<string, unknown>; } catch { throw new Error("The build configuration isn’t valid JSON."); }
       const updated = await updateScopeItem(item.id, { kind: editingScopeKind, title: editingScopeTitle.trim(), body: editingScopeBody.trim(), configuration });
       setScope(old => old.map(row => row.id === updated.id ? updated : row));
       setEditingScopeId(null);
-    } catch (e) { setScopeError(e instanceof Error ? e.message : "Could not save scope edit."); }
+    } catch (e) { setScopeError(friendlyError(e, "Couldn’t save your changes.")); }
   }
   async function startAutomationBuild() {
     if (!selected || !selectedBuildItems.length) return;
@@ -396,7 +461,7 @@ export default function LiveWorkspace({ params }: { params: Promise<{ projectId:
         if (["queued", "importing", "testing"].includes(next.status)) window.setTimeout(() => void poll(), 1500);
       };
       if (["queued", "importing", "testing"].includes(build.status)) window.setTimeout(() => void poll(), 500);
-    } catch (e) { setBuildError(e instanceof Error ? e.message : "Could not start build and test."); }
+    } catch (e) { setBuildError(friendlyError(e, "The build couldn’t start.")); }
   }
   async function runBuildPreview() {
     if (!automationBuild) return;
@@ -405,7 +470,7 @@ export default function LiveWorkspace({ params }: { params: Promise<{ projectId:
       const lead = JSON.parse(previewLead) as Record<string, unknown>;
       const run = await createAutomationPreview(automationBuild.id, lead);
       setPreviewRuns(old => [run, ...old.filter(item => item.id !== run.id)]);
-    } catch (e) { setPreviewError(e instanceof Error ? e.message : "Automation preview failed."); }
+    } catch (e) { setPreviewError(e instanceof SyntaxError ? "The sample isn’t valid JSON." : friendlyError(e, "The preview didn’t run.")); }
     finally { setPreviewBusy(false); }
   }
   async function submitPreviewChangeRequest() {
@@ -415,7 +480,7 @@ export default function LiveWorkspace({ params }: { params: Promise<{ projectId:
       const created = await createPreviewChangeRequest(appPreview.id, changeRequestText.trim());
       setChangeRequests(old => [created, ...old]);
       setChangeRequestText("");
-    } catch (e) { setChangeRequestError(e instanceof Error ? e.message : "Could not submit the change request."); }
+    } catch (e) { setChangeRequestError(friendlyError(e, "Couldn’t send the change request.")); }
     finally { setChangeRequestBusy(false); }
   }
   async function applyPreviewChangeRequest(requestItem: AutomationPreviewChangeRequest) {
@@ -431,61 +496,775 @@ export default function LiveWorkspace({ params }: { params: Promise<{ projectId:
         window.localStorage.setItem(`tellsmith-preview-version:${automationBuild!.id}`, nextVersion);
       }
       if (versions[0]) setChangeRequests(await previewChangeRequests(versions[0].id));
-    } catch (e) { setChangeRequestError(e instanceof Error ? e.message : "Could not apply the preview change."); }
+    } catch (e) { setChangeRequestError(friendlyError(e, "Couldn’t apply that change.")); }
     finally { setChangeRequestBusy(false); }
   }
-  return <main className="workspace">
-    <header><div><Link href="/workspace">TellSmith workspace</Link><h1>Live engineering</h1><p>From Conversation to Verified Delivery.</p></div></header>
-    {error && <p role="alert" className="error">{error}</p>}
-    <section className="live-grid"><section className="panel stack">
-      <h2>Project meetings</h2>
-      <div className="controls"><button disabled={busy || !!join} onClick={() => action(async () => { const row = await createLiveSession(projectId); setSelected(row); await refresh(); })}>Start meeting</button><button className="secondary" disabled={busy} onClick={() => action(refresh)}>Refresh meetings</button></div>
-      <label>Meeting<select aria-label="Meeting" value={selected?.id ?? ""} disabled={!!join} onChange={e => { setSelected(sessions.find(row => row.id === e.target.value) ?? null); setAnalysisRunState(null); setAnalysis(null); setAnalysisHistory([]); }}><option value="">Select a meeting</option>{sessions.map(row => <option key={row.id} value={row.id}>{new Date(row.created_at).toLocaleString()} · {row.status}</option>)}</select></label>
-      {selected && <><p data-testid="meeting-status">Meeting {selected.status}</p><label>Invitation link<input aria-label="Invitation link" readOnly value={typeof window === "undefined" ? "" : `${window.location.origin}/workspace/live/${projectId}?session=${selected.id}`} /></label><p className="muted">Share with a registered organization member. A link alone does not grant access.</p>
-        {!join && !["ended", "failed"].includes(selected.status) && <button disabled={busy} onClick={() => voiceAction(async () => { setClosingRoom(false); setJoin(await joinLiveSession(selected.id, deviceId)); })}>Join meeting</button>}
-        {join && <LiveKitRoom token={join.token} serverUrl={join.livekit_url} connect={!closingRoom} audio={false} video={false} onError={voiceReport} onDisconnected={handleDisconnected}><MeetingControls leave={leave} />{selected && <TabTranscriptCapture sessionId={selected.id} active={!closingRoom && selected.status === "active"} onLine={handleSpeechLine} />}</LiveKitRoom>
-}
-        {!["ended", "failed"].includes(selected.status) && <button className="secondary" disabled={busy} onClick={() => action(async () => { await request(`/live-sessions/${selected.id}/end`, { method: "POST" }, true); setClosingRoom(true); await refresh(); })}>End meeting for everyone</button>}
-      </>}
-    </section><aside className="panel stack"><h2>AI engineer</h2><p role="status" data-testid="ai-state">{agentLabel}</p>{agent === "disabled" ? <p className="muted">Voice AI is unavailable because the worker is disabled. Text analysis below remains available.</p> : <><button disabled={busy || !join || agent === "unavailable"} onClick={() => voiceAction(async () => { const run = await request<{ status: string }>(`/live-sessions/${selected!.id}/ai-agent`, { method: "POST" }, true); setAgent(run.status); })}>Enable voice AI</button><p className="muted">Voice uses the configured LiveKit worker and speech providers. No meeting recording is stored.</p></>}{voiceError && <p role="alert" className="error">{voiceError}</p>}<h2>Engineering activity</h2><ul data-testid="activity-feed">{summarizeEvents(events).map(row => <li key={row.key} className={row.tone === "warning" ? "error" : undefined}>{row.label}{row.count > 1 ? ` \u00d7${row.count}` : ""}</li>)}</ul><section data-testid="working-preview"><h2>Working preview</h2>{!automationBuild && <p className="muted">Complete a successful lead-routing build to enable a synthetic preview.</p>}{automationBuild?.status === "outdated" && <p role="status" className="error">This build is outdated because locked scope changed. Build again from the current locked scope.</p>}{automationBuild && ["queued", "importing", "testing"].includes(automationBuild.status) && <p role="status">Build in progress; preview will be available after verification.</p>}{automationBuild?.status === "failed" && <p role="alert" className="error">Preview unavailable because the build failed: {automationBuild.error_message ?? "unknown build error"}</p>}{automationBuild?.status === "succeeded" && <><p className="muted">Synthetic lead only. Execution uses the isolated mock CRM; no real customer system or credentials are contacted.</p><label>Preview lead JSON<textarea aria-label="Preview lead JSON" value={previewLead} onChange={e => setPreviewLead(e.target.value)} /></label><button disabled={previewBusy} onClick={() => void runBuildPreview()}>{previewBusy ? "Running preview…" : "Run automation preview"}</button>{previewError && <p role="alert" className="error">{previewError}</p>}{previewRuns.length > 0 && <ul data-testid="preview-results">{previewRuns.map(run => <li key={run.id}><strong>{run.status}</strong>{run.execution_id ? ` · n8n execution ${run.execution_id}` : " · no execution recorded"}{run.error_message ? ` · ${run.error_message}` : ""}<details><summary>Preview evidence</summary><pre>{JSON.stringify(run.result, null, 2)}</pre></details></li>)}</ul>}{previewRuns.length === 0 && <p className="muted">No preview runs yet.</p>}</>}</section></aside></section>
-    {automationBuild?.status === "succeeded" && appPreviews.length > 0 && <section className="panel stack" data-testid="generated-app-preview"><h2>Generated app previews</h2><p className="muted">Each version is generated from the locked lead-routing requirement. Synthetic data only; no real CRM is contacted.</p><label>Active preview version<select aria-label="Preview version" value={selectedPreviewVersion} onChange={e => { setSelectedPreviewVersion(e.target.value); window.localStorage.setItem(`tellsmith-preview-version:${automationBuild.id}`, e.target.value); }}>{appPreviews.map(version => <option key={version.id} value={version.version}>Version {version.version}{version.version === appPreview?.version ? " · current" : ""}</option>)}</select></label><div className="preview-version-compare"><strong>Selected Version {activeAppPreview?.version}</strong><span> · {activeAppPreview?.version === appPreview?.version ? "current build" : "historical version"}</span><p className="muted">Form fields: {activeAppPreview?.preview_fields.join(", ") || "not recorded"}</p></div>{activeAppPreview && <article className="panel stack"><h3>Version {activeAppPreview.version}{activeAppPreview.version === appPreview?.version ? " · current" : ""}</h3>{activeAppPreview.change_request_id && <p className="muted">Created by engineer-applied change request {activeAppPreview.change_request_id}.</p>}<iframe title={`Generated lead intake preview version ${activeAppPreview.version}`} sandbox="allow-forms allow-scripts allow-same-origin" src={`${apiBaseUrl}${activeAppPreview.preview_url}`} style={{ width: "100%", minHeight: 620, border: "1px solid #dce2ed", borderRadius: 12 }} />{activeAppPreview.version === appPreview?.version && <><details><summary>Technical details</summary><p>App hash: {activeAppPreview.app_hash ?? "not recorded"}</p><p>Scope hash: {activeAppPreview.scope_hash}</p><p>Workflow hash: {activeAppPreview.workflow_hash}</p></details><label>Request a change<textarea aria-label="Preview change request" value={changeRequestText} onChange={e => setChangeRequestText(e.target.value)} placeholder="Describe a supported change, for example: Add a company field to the lead intake form." /></label><button className="secondary" disabled={changeRequestBusy || !changeRequestText.trim()} onClick={() => void submitPreviewChangeRequest()}>{changeRequestBusy ? "Submitting…" : "Request change"}</button>{changeRequestError && <p role="alert" className="error">{changeRequestError}</p>}{changeRequests.length > 0 && <ul data-testid="preview-change-requests">{changeRequests.map(requestItem => <li key={requestItem.id}><strong>{requestItem.status}</strong>: {requestItem.request_text}{requestItem.status === "open" && <button className="secondary" disabled={changeRequestBusy} onClick={() => void applyPreviewChangeRequest(requestItem)}>Apply supported change</button>}</li>)}</ul>}</>}</article>}</section>}
-    {automationBuild?.status === "succeeded" && appPreview?.status === "outdated" && <section className="panel stack" data-testid="generated-app-preview"><h2>Generated app preview unavailable</h2><p role="status" className="error">The locked scope or workflow changed. Build again to generate a current preview.</p></section>}
-    {automationBuild?.status === "succeeded" && previewRuns.map(run => ({ run, outcome: previewOutcome(automationBuild, run) })).find(entry => entry.outcome) && <section className="panel stack" data-testid="preview-summary"><h2>Latest preview outcome</h2>{previewRuns.map(run => ({ run, outcome: previewOutcome(automationBuild, run) })).filter((entry): entry is { run: AutomationPreviewRun; outcome: { label: string; receipt: string } } => Boolean(entry.outcome)).slice(0, 1).map(({ run, outcome }) => <div key={run.id}><p>{outcome.label}</p><p>Mock CRM receipt: {outcome.receipt}</p></div>)}</section>}
-    {selected && <section className="panel stack"><h2>Live scope</h2>
-      <p className="muted">Transcript evidence is preserved verbatim. Only the explicitly bound engineer can lock scope; locking never approves, builds, exports, or dispatches work.</p>
-      <div className="controls"><span>Engineer: {selected.engineer_user_id ? <span title={selected.engineer_external_participant_id ?? undefined}>bound</span> : "not bound"}</span>{!selected.engineer_user_id && <><input aria-label="External engineer participant ID" placeholder="Meeting participant ID" value={externalParticipantId} onChange={e => setExternalParticipantId(e.target.value)} /><button className="secondary" onClick={() => void bindCurrentEngineer()}>Bind me as engineer</button></>}<button className="secondary" disabled={!transcript.length} onClick={() => void runScopeExtraction()}>Extract scope from transcript</button></div>
-      {scopeError && <p role="alert" className="error">{scopeError}</p>}
-      <div className="scope-grid">{(["needs_evidence", "problem", "proposal", "question", "locked", "rejected"] as const).map(lane => <section className="panel stack" key={lane}><h3>{lane === "needs_evidence" ? "Needs evidence" : lane === "rejected" ? "Dropped" : lane === "question" ? "Open questions" : lane[0].toUpperCase() + lane.slice(1)}</h3>{scope.filter(item => lane === "needs_evidence" ? item.status === "needs_evidence" : lane === "locked" ? item.status === "locked" : lane === "rejected" ? item.status === "rejected" : item.kind === lane && item.status === "proposed").map(item => <article key={item.id}>{editingScopeId === item.id ? <><select aria-label="Scope label" value={editingScopeKind} onChange={e => setEditingScopeKind(e.target.value as ScopeItem["kind"])}><option value="problem">Problem</option><option value="proposal">Proposed</option><option value="question">Open question</option></select><input value={editingScopeTitle} onChange={e => setEditingScopeTitle(e.target.value)} /><textarea value={editingScopeBody} onChange={e => setEditingScopeBody(e.target.value)} /><label>Structured build configuration (JSON)<textarea value={editingScopeConfiguration} onChange={e => setEditingScopeConfiguration(e.target.value)} /></label><div className="controls"><button className="secondary" onClick={() => void saveScopeEdit(item)}>Save edit</button><button className="secondary" onClick={() => setEditingScopeId(null)}>Cancel</button></div></> : <><strong>{item.title}</strong><p>{item.body}</p>{item.evidence.length > 0 && <blockquote className="muted">“{item.evidence[0].excerpt}” — {item.evidence[0].speaker_id}</blockquote>}{item.status === "needs_evidence" && <p role="alert" className="error">Not verified. {unresolvedEvidence(item.configuration).length > 0 ? `These quotes were not found in the transcript: ${unresolvedEvidence(item.configuration).map(q => `“${q}”`).join(", ")}.` : "No supporting quote was cited."} Drop it, or confirm it with the client so it is said on the record.</p>}{item.evidence.length > 1 && <details><summary>All evidence ({item.evidence.length})</summary><ul>{item.evidence.map((ev, i) => <li key={`${ev.line_id}-${i}`}>“{ev.excerpt}” · {ev.speaker_id} · {ev.timestamp}</li>)}</ul></details>}<div className="controls">{item.status === "proposed" && selected.engineer_user_id && <><button className="secondary" onClick={() => { setEditingScopeId(item.id); setEditingScopeTitle(item.title); setEditingScopeBody(item.body); setEditingScopeKind(item.kind); setEditingScopeConfiguration(JSON.stringify(item.configuration ?? {}, null, 2)); }}>Edit</button><button className="secondary" onClick={() => void scopeAction(item, lockScopeItem)}>Lock scope</button><button className="secondary" onClick={() => void scopeAction(item, rejectScopeItem)}>Drop</button></>}{item.status === "locked" && selected.engineer_user_id && <label><input type="checkbox" checked={selectedBuildItems.includes(item.id)} onChange={e => setSelectedBuildItems(old => e.target.checked ? [...old, item.id] : old.filter(id => id !== item.id))} /> Select for build</label>}{item.status === "rejected" && selected.engineer_user_id && <button className="secondary" onClick={() => void scopeAction(item, reproposeScopeItem)}>Re-propose</button>}{item.status === "needs_evidence" && selected.engineer_user_id && <button className="secondary" onClick={() => void scopeAction(item, rejectScopeItem)}>Drop</button>}</div></>}</article>)}</section>)}</div>
-      {selected.engineer_user_id && <section className="panel stack" data-testid="scope-build"><h3>Build and test</h3><p className="muted">Only selected locked scope items are used. Unsupported or incomplete configuration is blocked.</p><button disabled={!selectedBuildItems.length || Boolean(automationBuild && ["queued", "importing", "testing"].includes(automationBuild.status))} onClick={() => void startAutomationBuild()}>Build and test</button>{buildError && <p role="alert" className="error">{buildError}</p>}{automationBuild && <details open><summary>Build {automationBuild.status}</summary><p>Scope hash: {automationBuild.scope_hash}</p><p>Workflow hash: {automationBuild.workflow_hash ?? "not generated"}</p><p>n8n workflow: {automationBuild.n8n_workflow_id ?? "not imported"}</p><pre>{JSON.stringify(automationBuild.test_results, null, 2)}</pre>{automationBuild.error_message && <p role="alert" className="error">{automationBuild.error_message}</p>}</details>}</section>}
-<section className="panel stack"><h3>Live transcript</h3>{transcript.length === 0 ? <p className="muted">No transcript lines yet.</p> : <ul>{transcript.map(line => <li key={line.id} data-testid="transcript-line"><strong>{line.speaker_identity}</strong> · {new Date(line.occurred_at).toLocaleTimeString()} — {line.text}</li>)}</ul>}</section>
 
-      <h2>Requirements and decisions</h2>
-      <p>Drafts require explicit human approval. No implementation is triggered.</p>
-      <h3>Analyze conversation text</h3>
-      <p className="muted">Submitted text is source material. Evidence must match it exactly; suggested acceptance criteria are clearly labeled as AI suggestions.</p>
-      <label>Source identifier (optional)<input maxLength={128} value={sourceId} onChange={e => setSourceId(e.target.value)} placeholder="e.g. client-notes-01" /></label>
-      <label>Conversation text<textarea required maxLength={20000} rows={8} value={sourceText} onChange={e => setSourceText(e.target.value)} placeholder="Paste the client’s requirements or notes." /></label>
-      <button disabled={analysisBusy || !sourceText.trim()} onClick={() => void analyze()}>{analysisBusy ? "Analyzing…" : "Analyze with Groq"}</button>
-      {analysisRunState && <p role="status">Analysis run {analysisRunState.status} · attempt {analysisRunState.attempts}/{analysisRunState.max_attempts}{analysisRunState.error_message ? ` · ${analysisRunState.error_message}` : ""}</p>}
-      {!!analysisHistory.length && <details><summary>Analysis run history</summary><ul>{analysisHistory.map(run => <li key={run.id}>{run.status} · {run.attempts}/{run.max_attempts}{run.error_message ? ` · ${run.error_message}` : ""}{(run.status === "queued" || run.status === "running") && <button className="secondary" onClick={() => void updateAnalysisRun(run.id, cancelAnalysisRun)}>Cancel</button>}{run.status === "failed" && <button className="secondary" onClick={() => void updateAnalysisRun(run.id, retryAnalysisRun)}>Retry</button>}{run.status === "succeeded" && run.result && <button className="secondary" onClick={() => { setAnalysisRunState(run); setAnalysis(run.result); }}>Open result</button>}</li>)}</ul></details>}
-      {analysis && <div className="stack" data-testid="text-analysis-result"><h3>{analysis.clarification_needed ? "Clarification needed" : "Draft findings"}</h3>
-        {!!analysis.clarification_questions.length && <><p>Questions to resolve:</p><ul>{analysis.clarification_questions.map(question => <li key={question}>{question}</li>)}</ul></>}
-        {analysis.automation_spec && <article className="panel stack" data-testid="automation-spec"><h3>Automation specification</h3><p><strong>{analysis.automation_spec.name}</strong> <span className="muted">(synthetic discovery data)</span></p><p>Trigger: {String(analysis.automation_spec.trigger.event ?? analysis.automation_spec.trigger.type ?? "Not specified")}</p><p>Required fields: {analysis.automation_spec.required_fields.join(", ") || "None"}</p><p>Routing: {analysis.automation_spec.routing_rules.map(formatAutomationRoute).join(", ") || "Not specified"}</p><p>Action: {analysis.automation_spec.actions.map(action => { const system = resolveAutomationSystem(analysis.automation_spec!, action.system); const endpoint = typeof system?.url === "string" ? ` → ${system.url}` : " → endpoint missing"; return `${String(action.type ?? "action")} via ${String(action.system ?? "system")}${endpoint}`; }).join(", ") || "Not specified"}</p>{analysis.automation_spec.missing_details.length > 0 && <><p className="error">Resolve before export:</p><ul>{analysis.automation_spec.missing_details.map(item => <li key={item}>{item}</li>)}</ul></>}</article>}
-        {analysis.requirements.map(requirement => <article className="panel" key={requirement.title}><h4>{requirement.title}</h4><p>{requirement.statement}</p><p className="muted">Proposed acceptance criteria (AI suggestion): {requirement.suggested_acceptance_criteria.join("; ") || "None"}</p><p className="muted">Evidence: {requirement.evidence.map(evidence => `“${evidence.excerpt}”`).join("; ") || "No cited excerpt"}</p><button disabled={busy} onClick={() => action(async () => { await createArtifact(selected.id, "requirement", requirement.title, { statement: requirement.statement, suggested_acceptance_criteria: requirement.suggested_acceptance_criteria, evidence: requirement.evidence, automation_spec: analysis.automation_spec ?? null, provenance: { source: "text_analysis", source_id: requirement.evidence[0]?.source_id ?? null } }); setItems(await artifacts(selected.id)); })}>Save proposed requirement</button></article>)}
-        {analysis.decisions.map(decision => <article className="panel" key={decision.title}><h4>{decision.kind === "exclusion" ? "Scope exclusion" : decision.kind === "deferred" ? "Deferred decision" : "Decision"}: {decision.title}</h4><p>{decision.statement}</p><p className="muted">Evidence: {decision.evidence.map(evidence => `“${evidence.excerpt}”`).join("; ") || "No cited excerpt"}</p><button disabled={busy} onClick={() => action(async () => { await createArtifact(selected.id, "decision", decision.title, { statement: decision.statement, kind: decision.kind, evidence: decision.evidence, provenance: { source: "text_analysis", kind: decision.kind, source_id: decision.evidence[0]?.source_id ?? null } }); setItems(await artifacts(selected.id)); })}>Save proposed decision</button></article>)}
-      </div>}
-      <form className="stack" onSubmit={e => { e.preventDefault(); void action(async () => { await createArtifact(selected.id, kind, title); setTitle(""); setItems(await artifacts(selected.id)); }); }}>
-        <label>Artifact type<select value={kind} onChange={e => setKind(e.target.value as "requirement" | "decision")}><option value="requirement">Requirement</option><option value="decision">Decision</option></select></label>
-        <label>Draft title<input required maxLength={200} value={title} onChange={e => setTitle(e.target.value)} /></label>
-        <button disabled={busy}>Add draft</button>
-      </form>
-      {!items.length && <p>No requirements or decisions yet.</p>}
-      <ul>{items.map(item => <li key={item.id}><button className="secondary" onClick={() => void selectArtifact(item.id)} disabled={artifactBusy}>{item.artifact_type}: {item.title} — {item.status}</button></li>)}</ul>
-      {artifactError && <p role="alert" className="error">{artifactError}</p>}
-      {Boolean(selectedArtifact?.body.automation_spec) && <p className="muted" data-testid="automation-label">TellSmith controlled execution is a simulation against a mock CRM. The experimental n8n JSON export contains no credentials; any n8n execution evidence is a separate recorded run for its stated approved artifact and export hash, not proof for a newly generated export.</p>}
-      {selectedArtifact?.status === "approved" && selectedArtifact.artifact_type === "requirement" && automationExportPayload && <div className="controls"><button type="button" className="secondary" onClick={downloadAutomationExport}>Download n8n JSON</button></div>}
-      {selectedArtifact && <article className="panel stack" data-testid="artifact-detail"><h3>Artifact details</h3><p><strong>{selectedArtifact.title}</strong></p><p>Status: {selectedArtifact.status}</p><p>Type: {selectedArtifact.artifact_type}</p>{selectedArtifact.artifact_type === "decision" && <p>Decision kind: {typeof selectedArtifact.body.kind === "string" ? (selectedArtifact.body.kind === "exclusion" ? "Scope exclusion" : selectedArtifact.body.kind === "deferred" ? "Deferred decision" : "Decision") : "Not recorded in this older artifact"}</p>}<p>Session: {selectedArtifact.live_session_id ?? "No session reference"}</p><details><summary>Technical details</summary><pre>{JSON.stringify(selectedArtifact.body, null, 2)}</pre></details>{Array.isArray(selectedArtifact.body.evidence) ? <><h4>Evidence</h4><ul>{(selectedArtifact.body.evidence as { excerpt?: unknown; source_id?: unknown }[]).map((evidence, index) => <li key={index}>“{typeof evidence.excerpt === "string" ? evidence.excerpt : "Evidence excerpt unavailable"}” · source: {typeof evidence.source_id === "string" ? evidence.source_id : "No source identifier recorded"}</li>)}</ul></> : <p className="muted">No structured evidence metadata was recorded in this artifact.</p>}{selectedArtifact.body.provenance ? <p>Provenance: {JSON.stringify(selectedArtifact.body.provenance)}</p> : <p className="muted">No text-analysis provenance was recorded in this artifact.</p>}{Array.isArray(selectedArtifact.body.suggested_acceptance_criteria) && <p>AI-suggested acceptance criteria: {selectedArtifact.body.suggested_acceptance_criteria.join("; ") || "None"}</p>}{selectedArtifact.status === "proposed" ? <><p className="muted">Approval is limited to organization owners and admins. Approval does not execute code or start an AI worker.</p><button disabled={artifactBusy} onClick={() => void approveSelectedArtifact()}>{artifactBusy ? "Approving…" : "Approve artifact"}</button></> : <p role="status">Approved by {selectedArtifact.approved_by_user_id ?? "an authorized reviewer"} at {selectedArtifact.approved_at ? new Date(selectedArtifact.approved_at).toLocaleString() : "time not recorded"}.</p>}{selectedArtifact.status === "approved" && selectedArtifact.artifact_type === "requirement" && <><button disabled={artifactBusy} onClick={() => void createTaskFromArtifact()}>Create development task</button>{selectedArtifact.body.automation_spec && <div className="panel stack" data-testid="automation-delivery"><h3>Deliver automation</h3><p className="muted">Synthetic workflow only. n8n export contains no credentials; execution uses TellSmith’s controlled mock CRM.</p><button onClick={() => void loadAutomationExport()}>Export n8n workflow JSON</button><button className="secondary" onClick={() => void runAutomation()}>Run controlled mock execution</button><label>Synthetic lead JSON<textarea value={automationLead} onChange={e => setAutomationLead(e.target.value)} /></label>{automationError && <p role="alert" className="error">{automationError}</p>}{automationExportText && <details open><summary>n8n export</summary><pre>{automationExportText}</pre></details>}{automationResult && <details open><summary>Execution evidence</summary><pre>{JSON.stringify(automationResult, null, 2)}</pre></details>}</div>}</>}</article>}
-      <section className="panel stack"><h2>Development tasks</h2><p className="muted">Tasks are snapshots of approved requirements. Creating or exporting one does not execute code or launch Codex.</p>{!tasks.length && <p>No development tasks yet.</p>}<ul>{tasks.map(task => <li key={task.id}><button className="secondary" onClick={() => void selectTask(task.id)}>{task.title} — {task.status}</button></li>)}</ul>{taskError && <p role="alert" className="error">{taskError}</p>}{selectedTask && <article className="panel stack" data-testid="task-detail"><h3>{selectedTask.title}</h3><p>Status: {selectedTask.status}</p><p>Objective: {selectedTask.objective}</p><p>Source requirement: <button className="secondary" onClick={() => void selectArtifact(selectedTask.source_artifact_id)}>Open source requirement</button></p><h4>Approved scope</h4><p>{snapshotApprovedScope(selectedTask) ?? "Approved scope is missing from this task snapshot."}</p>{Array.isArray(selectedTask.scope.evidence) && <><h4>Evidence</h4><ul>{(selectedTask.scope.evidence as { excerpt?: string; source_id?: string }[]).map((item, index) => <li key={index}>“{item.excerpt ?? "Evidence unavailable"}” · source: {item.source_id ?? "not recorded"}</li>)}</ul></>}<p>AI-suggested acceptance criteria: {snapshotSuggestedCriteria(selectedTask).length ? snapshotSuggestedCriteria(selectedTask).join("; ") : "None recorded"}</p><details><summary>Technical snapshot</summary><pre>{JSON.stringify(selectedTask.requirement_snapshot, null, 2)}</pre></details><p>{selectedTask.confirmed_acceptance_criteria.length ? "Human-confirmed acceptance criteria:" : "Needs acceptance criteria."}</p>{selectedTask.confirmed_acceptance_criteria.length > 0 && <ul>{selectedTask.confirmed_acceptance_criteria.map(item => <li key={item}>{item}</li>)}</ul>}{selectedTask.status !== "ready" && <><label>Confirm acceptance criteria (one per line)<textarea value={taskCriteria} onChange={e => setTaskCriteria(e.target.value)} /></label><button disabled={artifactBusy} onClick={() => void confirmCriteria()}>Confirm criteria and mark ready</button></>}{selectedTask.status === "ready" && <><button onClick={() => void loadHandoff()}>Preview handoff</button><button className="secondary" disabled={!taskHandoffText} onClick={() => void copyHandoff()}>Copy Markdown</button><button className="secondary" disabled={!taskHandoffText} onClick={downloadHandoff}>Download Markdown</button>{taskHandoffText && <details open><summary>Handoff preview</summary><pre>{taskHandoffText}</pre></details>}</>}</article>}</section>
-    </section>}
-  </main>;
+  /* ---------------- Derived view data ---------------- */
+
+  const engineerExternalId = selected?.engineer_external_participant_id ?? null;
+  const speakerNames = useMemo(() => {
+    const names = new Map<string, { name: string; role: string; initials: string; you: boolean }>();
+    let clients = 0;
+    for (const line of transcript) {
+      const id = line.speaker_external_participant_id;
+      if (names.has(id)) continue;
+      if (engineerExternalId && id === engineerExternalId) names.set(id, { name: "Engineer", role: "Your side", initials: "EN", you: true });
+      else { clients += 1; names.set(id, { name: clients === 1 ? "Client" : `Client ${clients}`, role: "", initials: clients === 1 ? "CL" : `C${clients}`, you: false }); }
+    }
+    return names;
+  }, [transcript, engineerExternalId]);
+  const speakerFor = (id: string | undefined) => (id && speakerNames.get(id)) || (id && engineerExternalId === id ? { name: "Engineer", role: "Your side", initials: "EN", you: true } : { name: "Client", role: "", initials: "CL", you: false });
+
+  const baseTime = selected?.started_at ?? selected?.created_at ?? null;
+  const clock = (iso: string | undefined) => {
+    if (!iso) return "";
+    const at = new Date(iso).getTime();
+    if (Number.isNaN(at)) return "";
+    const base = baseTime ? new Date(baseTime).getTime() : NaN;
+    const diff = Math.round((at - base) / 1000);
+    if (Number.isNaN(diff) || diff < 0 || diff > 36000) return new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    return `${String(Math.floor(diff / 60)).padStart(2, "0")}:${String(diff % 60).padStart(2, "0")}`;
+  };
+  const lineDomId = (lineId: string) => `line-${lineId}`;
+  const lineByLineId = new Map(transcript.map(line => [line.line_id, line]));
+  const focusLine = (lineId: string) => { setActiveLine(lineId); revealLine(lineDomId(lineId)); };
+
+  const groups: TranscriptGroupView[] = [];
+  for (const line of transcript) {
+    const view = { key: line.line_id, time: clock(line.occurred_at), text: line.text, domId: lineDomId(line.line_id) };
+    const last = groups[groups.length - 1];
+    if (last && last.key.startsWith(`${line.speaker_external_participant_id}::`)) last.lines.push(view);
+    else {
+      const who = speakerFor(line.speaker_external_participant_id);
+      groups.push({ key: `${line.speaker_external_participant_id}::${line.id}`, name: who.name, role: who.role, initials: who.initials, you: who.you, lines: [view] });
+    }
+  }
+
+  const quoteFor = (item: ScopeItem): QuoteView | null => {
+    const ev = item.evidence[0];
+    if (!ev?.excerpt) return null;
+    const line = ev.line_id ? lineByLineId.get(ev.line_id) : undefined;
+    const who = speakerFor(ev.speaker_id ?? line?.speaker_external_participant_id);
+    return {
+      text: ev.excerpt, speaker: who.name, role: "",
+      time: line ? clock(line.occurred_at) : clock(ev.timestamp), active: Boolean(line && activeLine === line.line_id),
+      onShow: line ? () => focusLine(line.line_id) : undefined,
+    };
+  };
+
+  const isEngineer = Boolean(selected?.engineer_user_id);
+  const proposed = scope.filter(item => item.status === "proposed");
+  const needsEvidence = scope.filter(item => item.status === "needs_evidence");
+  const locked = scope.filter(item => item.status === "locked");
+  const dropped = scope.filter(item => item.status === "rejected");
+  const tabs = [
+    { id: "proposed" as const, label: "Proposed", count: proposed.length },
+    { id: "evidence" as const, label: "Needs evidence", count: needsEvidence.length },
+    { id: "locked" as const, label: "Locked", count: locked.length },
+    { id: "approved" as const, label: "Approved", count: items.filter(item => item.status === "approved").length },
+  ];
+  const visibleScope = tab === "proposed" ? proposed : tab === "evidence" ? needsEvidence : tab === "locked" ? locked : [];
+
+  const activeScopeTotal = proposed.length + needsEvidence.length + locked.length;
+  const segments: ("ok" | "wait" | "warn")[] = [...locked.map(() => "ok" as const), ...proposed.map(() => "wait" as const), ...needsEvidence.map(() => "warn" as const)];
+  const readinessSummary = activeScopeTotal === 0
+    ? "Nothing to build yet. Requirements appear as the client describes what they need."
+    : [proposed.length && `${proposed.length} waiting for the client`, needsEvidence.length && `${needsEvidence.length} need${needsEvidence.length === 1 ? "s" : ""} evidence`].filter(Boolean).join(" · ") || "Every requirement is locked.";
+  const buildRunning = Boolean(automationBuild && ["queued", "importing", "testing"].includes(automationBuild.status));
+
+  // Automation preview: derived from structured configuration on requirements.
+  const flow = (() => {
+    const trigger: FlowStep[] = []; const conditions: FlowStep[] = []; const actions: FlowStep[] = [];
+    for (const item of [...locked, ...proposed, ...needsEvidence]) {
+      const config = item.configuration ?? {};
+      const on = item.status === "locked";
+      const ev = item.evidence[0];
+      const line = ev?.line_id ? lineByLineId.get(ev.line_id) : undefined;
+      const common = {
+        state: (on ? "on" : "pending") as FlowStep["state"],
+        pendingLabel: item.status === "needs_evidence" ? "Needs evidence" : "Not locked", pendingTone: (item.status === "needs_evidence" ? "warning" : "neutral") as FlowStep["pendingTone"],
+        from: line ? clock(line.occurred_at) : undefined, onFrom: line ? () => focusLine(line.line_id) : undefined,
+      };
+      const trig = config.trigger as Record<string, unknown> | undefined;
+      if (trig && typeof trig === "object") {
+        const what = String(trig.event ?? trig.type ?? "request");
+        trigger.push({ key: `${item.id}-t`, label: `When: ${humanize(what).toLowerCase()}`, detail: typeof config.name === "string" ? config.name : item.title, ...common });
+      }
+      const fields = Array.isArray(config.required_fields) ? config.required_fields.filter((f): f is string => typeof f === "string") : [];
+      if (fields.length) conditions.push({ key: `${item.id}-f`, label: "Has the required details", detail: fields.join(", "), ...common });
+      const rules = Array.isArray(config.routing_rules) ? config.routing_rules as Record<string, unknown>[] : [];
+      rules.forEach((rule, i) => conditions.push({ key: `${item.id}-r${i}`, label: formatAutomationRoute(rule), ...common }));
+      const acts = Array.isArray(config.actions) ? config.actions as Record<string, unknown>[] : [];
+      acts.forEach((act, i) => actions.push({
+        key: `${item.id}-a${i}`, label: `${humanize(String(act.type ?? "action"))}${act.system ? ` · ${String(act.system)}` : ""}`,
+        detail: i === acts.length - 1 && typeof config.failure_behavior === "string" ? config.failure_behavior : undefined, ...common,
+      }));
+    }
+    return { trigger, conditions, actions: [{ key: "all", steps: actions }] };
+  })();
+  const flowEmpty = flow.trigger.length + flow.conditions.length + flow.actions[0].steps.length === 0;
+
+  const lastLine = transcript[transcript.length - 1];
+  const diagTone: "ok" | "warn" | "off" = error || voiceError || automationBuild?.status === "failed" ? "warn" : selected?.status === "active" ? "ok" : "off";
+  const diagSummary = diagTone === "warn" ? "Something needs attention" : selected?.status === "active" ? "Everything is working" : selected ? `Meeting ${SESSION_LABEL[selected.status]}` : "No meeting selected";
+  const passedChecks = automationBuild ? Object.values(automationBuild.test_results).filter(result => (result as { verdict?: string }).verdict === "passed").length : 0;
+  const totalChecks = automationBuild ? Object.keys(automationBuild.test_results).length : 0;
+
+  const latestOutcome = automationBuild?.status === "succeeded"
+    ? previewRuns.map(run => ({ run, outcome: previewOutcome(automationBuild, run) })).find(entry => entry.outcome)
+    : undefined;
+
+  /* ---------------- Render ---------------- */
+
+  return (
+    <div className="ws">
+      <header className="ws-top">
+        <Link href="/workspace" aria-label="All workspaces" style={{ display: "flex" }}><LogoMark /></Link>
+        <nav aria-label="Breadcrumb" className="ws-crumbs">
+          <Link href="/workspace">Workspaces</Link>
+          <span className="sep" aria-hidden>/</span>
+          <strong>Live call</strong>
+        </nav>
+        {selected && (
+          <span className={`badge ${selected.status === "active" ? "badge-outline" : "badge-muted"}`}>
+            <span className={`dot ${selected.status === "active" ? "dot-live" : selected.status === "failed" ? "dot-warn" : "dot-off"}`} />
+            <span data-testid="meeting-status">Meeting {SESSION_LABEL[selected.status]}</span>
+          </span>
+        )}
+        <div className="ws-top-actions">
+          <label className="sr-only" htmlFor="meeting-select">Meeting</label>
+          <select id="meeting-select" className="select" aria-label="Meeting" style={{ height: 32, width: "auto", maxWidth: 260, fontSize: 13 }}
+            value={selected?.id ?? ""} disabled={!!join}
+            onChange={e => { setSelected(sessions.find(row => row.id === e.target.value) ?? null); setAnalysisRunState(null); setAnalysis(null); setAnalysisHistory([]); setActiveLine(null); }}>
+            <option value="">{sessions.length ? "Choose a meeting" : "No meetings yet"}</option>
+            {sessions.map(row => <option key={row.id} value={row.id}>{new Date(row.created_at).toLocaleString([], { dateStyle: "medium", timeStyle: "short" })} · {SESSION_LABEL[row.status]}</option>)}
+          </select>
+          <button type="button" className="btn btn-ghost btn-sm" onClick={() => { if (!busy) void action(refresh); }}>Refresh meetings</button>
+          {selected && <button type="button" className="btn btn-secondary btn-sm" onClick={() => setNotesOpen(true)}><IconNote />Paste notes</button>}
+          {!join && (
+            <button type="button" className={selected ? "btn btn-secondary btn-sm" : "btn btn-primary btn-sm"}
+              onClick={() => { if (!busy) void action(async () => { const row = await createLiveSession(projectId); setSelected(row); await refresh(); }); }}>
+              Start meeting
+            </button>
+          )}
+          {selected && !["ended", "failed"].includes(selected.status) && (
+            <button type="button" className="btn btn-danger-outline btn-sm"
+              onClick={() => { if (!busy) void action(async () => { await request(`/live-sessions/${selected.id}/end`, { method: "POST" }, true); setClosingRoom(true); await refresh(); }); }}>
+              End meeting for everyone
+            </button>
+          )}
+        </div>
+        {error && <div style={{ flexBasis: "100%" }}><ErrorNotice>{error}</ErrorNotice></div>}
+      </header>
+
+      <main className="ws-cols">
+        {/* ---------------- Left: call + transcript ---------------- */}
+        <section className="ws-col" aria-labelledby="h-transcript">
+          <div className="ws-col-body" style={{ paddingTop: 16, display: "flex", flexDirection: "column", gap: 16 }}>
+            {!selected ? (
+              <EmptyState icon={<IconMic size={18} />} title="No meeting open" compact>
+                Start a meeting, or choose an earlier one from the list at the top.
+              </EmptyState>
+            ) : (
+              <div className="panel" style={{ padding: 14, display: "flex", flexDirection: "column", gap: 12 }}>
+                {!join ? (
+                  <>
+                    {!["ended", "failed"].includes(selected.status) && (
+                      <button type="button" className="btn btn-primary btn-sm" style={{ alignSelf: "flex-start" }} aria-busy={busy}
+                        onClick={() => { if (!busy) void voiceAction(async () => { setClosingRoom(false); setJoin(await joinLiveSession(selected.id, deviceId)); }); }}>
+                        <BusyLabel busy={busy} idle="Join meeting" working="Joining…" />
+                      </button>
+                    )}
+                    <div className="field">
+                      <label className="field-label" htmlFor="invite-link">Invitation link</label>
+                      <input id="invite-link" className="input" aria-label="Invitation link" readOnly style={{ height: 32, fontSize: 12 }}
+                        value={typeof window === "undefined" ? "" : `${window.location.origin}/workspace/live/${projectId}?session=${selected.id}`} />
+                      <span className="field-hint">Only members of this workspace can join with it.</span>
+                    </div>
+                  </>
+                ) : (
+                  <LiveKitRoom token={join.token} serverUrl={join.livekit_url} connect={!closingRoom} audio={false} video={false} onError={voiceReport} onDisconnected={handleDisconnected}>
+                    <MeetingControls leave={leave} />
+                    <div style={{ marginTop: 12 }}>
+                      <TabTranscriptCapture sessionId={selected.id} active={!closingRoom && selected.status === "active"} onLine={handleSpeechLine} />
+                    </div>
+                  </LiveKitRoom>
+                )}
+                {voiceError && <p role="alert" className="inline-error">{voiceError}</p>}
+                <aside style={{ display: "flex", flexDirection: "column", gap: 8, paddingTop: 12, borderTop: "1px solid var(--gray-200)" }} aria-label="Voice assistant">
+                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                    <span style={{ fontSize: 13, fontWeight: 600 }}>Voice assistant</span>
+                    <span className="badge badge-muted" style={{ marginLeft: "auto" }}><span role="status" data-testid="ai-state">{agentLabel}</span></span>
+                  </div>
+                  {agent === "disabled" ? (
+                    <p className="t-small muted">Voice AI is unavailable right now. The transcript and notes still draft requirements.</p>
+                  ) : (
+                    <>
+                      <button type="button" className="btn btn-secondary btn-sm" style={{ alignSelf: "flex-start" }}
+                        disabled={!join || agent === "unavailable"} aria-describedby="voice-hint"
+                        onClick={() => voiceAction(async () => { const run = await request<{ status: string }>(`/live-sessions/${selected.id}/ai-agent`, { method: "POST" }, true); setAgent(run.status); })}>
+                        Enable voice AI
+                      </button>
+                      <span className="btn-hint" id="voice-hint">{!join ? "Join the meeting first." : agent === "unavailable" ? "Not available for this meeting." : "Listens along and suggests requirements. Nothing is recorded."}</span>
+                    </>
+                  )}
+                </aside>
+              </div>
+            )}
+
+            <div style={{ display: "flex", alignItems: "center", gap: 10, paddingTop: 4 }}>
+              <h2 className="ws-col-title" id="h-transcript">Transcript</h2>
+              <span className="cap tnum">{transcript.length} line{transcript.length === 1 ? "" : "s"}</span>
+              {selected?.status === "active" && <span className="cap" style={{ marginLeft: "auto", display: "inline-flex", alignItems: "center", gap: 6 }}><span className="dot dot-live" />Following live</span>}
+            </div>
+            {transcript.length === 0 ? (
+              <EmptyState icon={<IconMic size={18} />} title={selected ? "Waiting for the call" : "No transcript yet"} compact>
+                {selected ? "Lines appear here as people speak, grouped by speaker." : "Open a meeting to see what’s been said."}
+              </EmptyState>
+            ) : (
+              <div style={{ marginLeft: -8, marginRight: -8 }}>
+                <TranscriptGroups groups={groups} activeKey={activeLine} lineTestId="transcript-line" />
+              </div>
+            )}
+          </div>
+        </section>
+
+        {/* ---------------- Centre: requirements ---------------- */}
+        <section className="ws-col ws-col-reqs" aria-labelledby="h-reqs">
+          <div className="ws-reqs-head">
+            <div style={{ display: "flex", alignItems: "center", gap: 10, minHeight: 48 }}>
+              <h2 className="ws-col-title" id="h-reqs">Requirements</h2>
+              <span className="cap">Each one quotes the call.</span>
+              {selected && transcript.length > 0 && (
+                <button type="button" className="btn btn-ghost btn-sm" style={{ marginLeft: "auto" }} onClick={() => void runScopeExtraction()}>Draft from transcript</button>
+              )}
+            </div>
+            <ReqTabs tabs={tabs} value={tab} onChange={setTab} label="Requirement status" panelId="req-panel" />
+          </div>
+          <div className="ws-col-body" id="req-panel" role="tabpanel" aria-labelledby={`tab-req-panel-${tab}`}>
+            <div className="ws-reqs-list">
+              {scopeError && <p role="alert" className="notice notice-error">{scopeError}</p>}
+              {selected && !isEngineer && tab !== "approved" && (
+                <div className="notice notice-info" style={{ flexDirection: "column" }}>
+                  <span>Only the engineer on this call can approve, change or drop requirements.</span>
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
+                    {!join && (
+                      <input className="input" aria-label="Your name on the call" placeholder="Your name on the call" style={{ height: 32, width: 220, fontSize: 13 }}
+                        value={externalParticipantId} onChange={e => setExternalParticipantId(e.target.value)} />
+                    )}
+                    <button type="button" className="btn btn-secondary btn-sm" onClick={() => void bindCurrentEngineer()}>I’m the engineer on this call</button>
+                  </div>
+                </div>
+              )}
+
+              {tab !== "approved" && (
+                <div className="scope-grid" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                  {visibleScope.map(item => {
+                    const quote = quoteFor(item);
+                    const status = item.status === "needs_evidence" ? "evidence" : item.status === "locked" ? "locked" : "proposed";
+                    const unresolved = unresolvedEvidence(item.configuration);
+                    const editing = editingScopeId === item.id;
+                    return (
+                      <RequirementCard key={item.id} status={status} eyebrow={KIND_LABEL[item.kind]} time={quote?.time}
+                        title={editing ? <span className="sr-only">Editing {item.title}</span> : item.title}
+                        body={editing ? undefined : item.body}
+                        quote={editing ? null : quote}
+                        missing={editing ? undefined : item.status === "needs_evidence"
+                          ? (unresolved.length ? <>These words weren’t found in the transcript: {unresolved.map(q => `“${q}”`).join(", ")}. Drop it, or ask the client to say it on the call.</> : "No line in the transcript supports this yet. Drop it, or ask the client to confirm it on the call.")
+                          : "No supporting quote yet."}
+                      >
+                        {editing ? (
+                          <form className="stack" onSubmit={e => { e.preventDefault(); void saveScopeEdit(item); }}>
+                            <div className="field">
+                              <label className="field-label" htmlFor={`kind-${item.id}`}>Type</label>
+                              <select id={`kind-${item.id}`} className="select" aria-label="Scope label" value={editingScopeKind} onChange={e => setEditingScopeKind(e.target.value as ScopeItem["kind"])}>
+                                <option value="problem">Problem</option><option value="proposal">Proposal</option><option value="question">Open question</option>
+                              </select>
+                            </div>
+                            <div className="field">
+                              <label className="field-label" htmlFor={`title-${item.id}`}>Requirement</label>
+                              <input id={`title-${item.id}`} className="input" value={editingScopeTitle} onChange={e => setEditingScopeTitle(e.target.value)} />
+                            </div>
+                            <div className="field">
+                              <label className="field-label" htmlFor={`body-${item.id}`}>Details</label>
+                              <textarea id={`body-${item.id}`} className="textarea" value={editingScopeBody} onChange={e => setEditingScopeBody(e.target.value)} />
+                            </div>
+                            <div className="field">
+                              <label className="field-label" htmlFor={`config-${item.id}`}>Structured build configuration (JSON)</label>
+                              <textarea id={`config-${item.id}`} className="textarea mono" value={editingScopeConfiguration} onChange={e => setEditingScopeConfiguration(e.target.value)} />
+                              <span className="field-hint">Optional. Describes the trigger, conditions and actions the build uses.</span>
+                            </div>
+                            <div className="card-actions">
+                              <button type="submit" className="btn btn-primary btn-sm">Save edit</button>
+                              <button type="button" className="btn btn-ghost btn-sm" onClick={() => setEditingScopeId(null)}>Cancel</button>
+                            </div>
+                          </form>
+                        ) : (
+                          <>
+                            {item.evidence.length > 1 && (
+                              <details className="disclosure">
+                                <summary>{item.evidence.length - 1} more quote{item.evidence.length === 2 ? "" : "s"}</summary>
+                                <ul style={{ margin: "8px 0 0", paddingLeft: 18, display: "flex", flexDirection: "column", gap: 4 }} className="t-small">
+                                  {item.evidence.slice(1).map((ev, i) => <li key={`${ev.line_id}-${i}`}>“{ev.excerpt}” · {speakerFor(ev.speaker_id).name}{ev.timestamp ? ` · ${clock(ev.timestamp)}` : ""}</li>)}
+                                </ul>
+                              </details>
+                            )}
+                            {isEngineer && item.status === "proposed" && (
+                              <div className="card-actions">
+                                <button type="button" className="btn btn-primary btn-sm" title="Approve and lock this wording for the build" onClick={() => void scopeAction(item, lockScopeItem)}>
+                                  <IconCheck />Approve
+                                </button>
+                                <button type="button" className="btn btn-secondary btn-sm" onClick={() => { setEditingScopeId(item.id); setEditingScopeTitle(item.title); setEditingScopeBody(item.body); setEditingScopeKind(item.kind); setEditingScopeConfiguration(JSON.stringify(item.configuration ?? {}, null, 2)); }}>Needs work</button>
+                                <button type="button" className="btn btn-danger btn-sm" style={{ marginLeft: "auto" }} onClick={() => void scopeAction(item, rejectScopeItem)}>Drop</button>
+                              </div>
+                            )}
+                            {isEngineer && item.status === "needs_evidence" && (
+                              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                                <div className="card-actions">
+                                  <button type="button" className="btn btn-primary btn-sm" disabled aria-describedby={`why-${item.id}`}><IconLock />Approve</button>
+                                  <button type="button" className="btn btn-danger btn-sm" style={{ marginLeft: "auto" }} onClick={() => void scopeAction(item, rejectScopeItem)}>Drop</button>
+                                </div>
+                                <span className="btn-hint" id={`why-${item.id}`}>Add a supporting quote to approve this.</span>
+                              </div>
+                            )}
+                            {isEngineer && item.status === "locked" && (
+                              <div className="card-row">
+                                <label className="checkbox">
+                                  <input type="checkbox" checked={selectedBuildItems.includes(item.id)} onChange={e => setSelectedBuildItems(old => e.target.checked ? [...old, item.id] : old.filter(id => id !== item.id))} />
+                                  Select for build
+                                </label>
+                                {item.locked_at && <span className="btn-hint">Locked {new Date(item.locked_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</span>}
+                              </div>
+                            )}
+                          </>
+                        )}
+                      </RequirementCard>
+                    );
+                  })}
+                  {visibleScope.length === 0 && (
+                    <EmptyState icon={<IconList size={18} />} title={
+                      tab === "proposed" ? (selected ? "Nothing waiting for review" : "No meeting open")
+                        : tab === "evidence" ? "Every requirement has a quote" : "Nothing locked yet"}>
+                      {tab === "proposed" ? (selected ? "New requirements appear here as the client describes what they need." : "Open a meeting to see its requirements.")
+                        : tab === "evidence" ? "Anything the client hasn’t clearly said yet lands here."
+                          : "Approve a requirement when the client confirms it. Its wording is then locked for the build."}
+                    </EmptyState>
+                  )}
+                  {dropped.length > 0 && (
+                    <div className="stack" style={{ gap: 8 }}>
+                      <button type="button" className="btn btn-ghost btn-sm" style={{ alignSelf: "flex-start" }} aria-expanded={showDropped} onClick={() => setShowDropped(v => !v)}>
+                        {showDropped ? "Hide dropped" : `Dropped (${dropped.length})`}
+                      </button>
+                      {showDropped && dropped.map(item => (
+                        <article key={item.id} className="card" style={{ background: "transparent", borderStyle: "dashed" }}>
+                          <div className="card-row"><span className="badge badge-neutral"><IconX size={12} />Dropped</span><span className="cap">{KIND_LABEL[item.kind]}</span></div>
+                          <h3 className="card-title" style={{ color: "var(--gray-700)" }}>{item.title}</h3>
+                          {isEngineer && <button type="button" className="btn btn-secondary btn-sm" style={{ alignSelf: "flex-start" }} onClick={() => void scopeAction(item, reproposeScopeItem)}>Re-propose</button>}
+                        </article>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {tab === "approved" && (
+                <div className="stack" style={{ gap: 12 }}>
+                  <p className="t-small muted">Requirement records for handoff. Approving one needs a workspace owner or admin, and doesn’t start any work by itself.</p>
+                  {artifactError && <p role="alert" className="notice notice-error">{artifactError}</p>}
+                  {items.length === 0 ? (
+                    <EmptyState icon={<IconCheck size={18} />} title="No records yet"
+                      action={selected ? <button type="button" className="btn btn-secondary btn-sm" style={{ marginTop: 6 }} onClick={() => setNotesOpen(true)}>Paste notes</button> : undefined}>
+                      Save a drafted requirement from your notes and it appears here for approval.
+                    </EmptyState>
+                  ) : (
+                    <ul style={{ listStyle: "none", margin: 0, padding: 0, display: "flex", flexDirection: "column", gap: 8 }}>
+                      {items.map(item => (
+                        <li key={item.id}>
+                          <button type="button" className="card" disabled={artifactBusy}
+                            style={{ width: "100%", textAlign: "left", flexDirection: "row", alignItems: "center", gap: 10, padding: "12px 14px", borderColor: selectedArtifact?.id === item.id ? "var(--accent)" : undefined }}
+                            onClick={() => void selectArtifact(item.id)}>
+                            {item.status === "approved" ? <StatusBadge status="approved" /> : <span className="badge badge-neutral">Waiting for approval</span>}
+                            <span style={{ fontWeight: 600, flex: "1 1 auto", minWidth: 0 }}>{item.title}</span>
+                            <span className="cap">{item.artifact_type === "decision" ? "Decision" : "Requirement"}</span>
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+
+                  {selectedArtifact && (
+                    <article className="card" data-testid="artifact-detail">
+                      <div className="card-row">
+                        {selectedArtifact.status === "approved" ? <StatusBadge status="approved" /> : <span className="badge badge-neutral">Waiting for approval</span>}
+                        <span className="cap">{selectedArtifact.artifact_type === "decision"
+                          ? (typeof selectedArtifact.body.kind === "string" ? (selectedArtifact.body.kind === "exclusion" ? "Scope exclusion" : selectedArtifact.body.kind === "deferred" ? "Deferred decision" : "Decision") : "Decision")
+                          : "Requirement"}</span>
+                      </div>
+                      <h3 className="card-title">{selectedArtifact.title}</h3>
+                      {typeof selectedArtifact.body.statement === "string" && <p className="card-body">{selectedArtifact.body.statement}</p>}
+                      {Array.isArray(selectedArtifact.body.evidence) && (selectedArtifact.body.evidence as { excerpt?: unknown; source_id?: unknown }[]).map((evidence, index) => (
+                        <div key={index} className="quote">
+                          <p className="quote-text">“{typeof evidence.excerpt === "string" ? evidence.excerpt : "Quote unavailable"}”</p>
+                          {typeof evidence.source_id === "string" && <span className="quote-meta">From notes: {evidence.source_id}</span>}
+                        </div>
+                      ))}
+                      {Array.isArray(selectedArtifact.body.suggested_acceptance_criteria) && selectedArtifact.body.suggested_acceptance_criteria.length > 0 && (
+                        <div className="t-small"><span className="cap">Suggested acceptance criteria</span>
+                          <ul style={{ margin: "4px 0 0", paddingLeft: 18 }}>{(selectedArtifact.body.suggested_acceptance_criteria as unknown[]).map((c, i) => <li key={i}>{String(c)}</li>)}</ul>
+                        </div>
+                      )}
+                      {selectedArtifact.status === "proposed" ? (
+                        <button type="button" className="btn btn-primary btn-sm" style={{ alignSelf: "flex-start" }} aria-busy={artifactBusy} onClick={() => void approveSelectedArtifact()}>
+                          <BusyLabel busy={artifactBusy} idle={<><IconCheck />Approve record</>} working="Approving…" />
+                        </button>
+                      ) : (
+                        <p role="status" className="btn-hint">Approved{selectedArtifact.approved_at ? ` ${new Date(selectedArtifact.approved_at).toLocaleString([], { dateStyle: "medium", timeStyle: "short" })}` : ""}.</p>
+                      )}
+                      {selectedArtifact.status === "approved" && selectedArtifact.artifact_type === "requirement" && (
+                        <>
+                          <button type="button" className="btn btn-secondary btn-sm" style={{ alignSelf: "flex-start" }} disabled={artifactBusy} onClick={() => void createTaskFromArtifact()}>Create development task</button>
+                          {Boolean(selectedArtifact.body.automation_spec) && (
+                            <div className="stack" data-testid="automation-delivery" style={{ paddingTop: 12, borderTop: "1px solid var(--gray-200)" }}>
+                              <h4 className="t-title">Deliver the automation</h4>
+                              <p className="btn-hint" data-testid="automation-label">Sample data only. The workflow file holds no passwords or keys, and test runs go to a stand-in system, never a real customer one.</p>
+                              <div className="card-actions">
+                                <button type="button" className="btn btn-secondary btn-sm" onClick={() => void loadAutomationExport()}>Export workflow file</button>
+                                {automationExportPayload && <button type="button" className="btn btn-secondary btn-sm" onClick={downloadAutomationExport}>Download workflow file</button>}
+                              </div>
+                              <div className="field">
+                                <label className="field-label" htmlFor="sample-lead">Sample lead (JSON)</label>
+                                <textarea id="sample-lead" className="textarea mono" value={automationLead} onChange={e => setAutomationLead(e.target.value)} />
+                              </div>
+                              <button type="button" className="btn btn-secondary btn-sm" style={{ alignSelf: "flex-start" }} onClick={() => void runAutomation()}>Run with sample data</button>
+                              {automationError && <p role="alert" className="inline-error">{automationError}</p>}
+                              {automationExportText && <details className="disclosure" open><summary>Workflow file</summary><pre className="code" style={{ marginTop: 8 }}>{automationExportText}</pre></details>}
+                              {automationResult && <details className="disclosure" open><summary>Sample run result</summary><pre className="code" style={{ marginTop: 8 }}>{JSON.stringify(automationResult, null, 2)}</pre></details>}
+                            </div>
+                          )}
+                        </>
+                      )}
+                    </article>
+                  )}
+
+                  <div className="stack" style={{ gap: 10, paddingTop: 8 }}>
+                    <h3 className="t-title">Handoff tasks</h3>
+                    <p className="btn-hint">A task is a snapshot of an approved requirement. Creating or exporting one doesn’t run any code.</p>
+                    {tasks.length === 0 ? <p className="t-small muted">No handoff tasks yet. Approve a record, then create a development task from it.</p> : (
+                      <ul style={{ listStyle: "none", margin: 0, padding: 0, display: "flex", flexDirection: "column", gap: 6 }}>
+                        {tasks.map(task => (
+                          <li key={task.id}>
+                            <button type="button" className="btn btn-ghost btn-sm" style={{ width: "100%", justifyContent: "flex-start" }} onClick={() => void selectTask(task.id)}>
+                              <span style={{ flex: "1 1 auto", textAlign: "left", overflow: "hidden", textOverflow: "ellipsis" }}>{task.title}</span>
+                              <span className={`badge ${task.status === "ready" ? "badge-success" : "badge-neutral"}`}>{task.status === "ready" ? "Ready" : "Draft"}</span>
+                            </button>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                    {taskError && <p role="alert" className="inline-error">{taskError}</p>}
+                    {selectedTask && (
+                      <article className="card" data-testid="task-detail">
+                        <div className="card-row"><span className={`badge ${selectedTask.status === "ready" ? "badge-success" : "badge-neutral"}`}>{selectedTask.status === "ready" ? "Ready for handoff" : "Needs acceptance criteria"}</span></div>
+                        <h3 className="card-title">{selectedTask.title}</h3>
+                        <p className="card-body">{selectedTask.objective}</p>
+                        <div className="t-small"><span className="cap">Approved scope</span><p>{snapshotApprovedScope(selectedTask) ?? "The approved wording is missing from this task."}</p></div>
+                        {Array.isArray(selectedTask.scope.evidence) && (selectedTask.scope.evidence as { excerpt?: string; source_id?: string }[]).map((ev, i) => (
+                          <div key={i} className="quote"><p className="quote-text">“{ev.excerpt ?? "Quote unavailable"}”</p>{ev.source_id && <span className="quote-meta">From notes: {ev.source_id}</span>}</div>
+                        ))}
+                        {snapshotSuggestedCriteria(selectedTask).length > 0 && <p className="btn-hint">Suggested: {snapshotSuggestedCriteria(selectedTask).join("; ")}</p>}
+                        <button type="button" className="btn btn-ghost btn-sm" style={{ alignSelf: "flex-start" }} onClick={() => void selectArtifact(selectedTask.source_artifact_id)}>Open source requirement</button>
+                        {selectedTask.confirmed_acceptance_criteria.length > 0 && (
+                          <div className="t-small"><span className="cap">Confirmed acceptance criteria</span>
+                            <ul style={{ margin: "4px 0 0", paddingLeft: 18 }}>{selectedTask.confirmed_acceptance_criteria.map(c => <li key={c}>{c}</li>)}</ul>
+                          </div>
+                        )}
+                        {selectedTask.status !== "ready" ? (
+                          <>
+                            <div className="field">
+                              <label className="field-label" htmlFor="criteria">Confirm acceptance criteria (one per line)</label>
+                              <textarea id="criteria" className="textarea" value={taskCriteria} onChange={e => setTaskCriteria(e.target.value)} />
+                            </div>
+                            <button type="button" className="btn btn-primary btn-sm" style={{ alignSelf: "flex-start" }} disabled={artifactBusy} onClick={() => void confirmCriteria()}>Confirm criteria and mark ready</button>
+                          </>
+                        ) : (
+                          <>
+                            <div className="card-actions">
+                              <button type="button" className="btn btn-secondary btn-sm" onClick={() => void loadHandoff()}>Preview handoff</button>
+                              <button type="button" className="btn btn-secondary btn-sm" disabled={!taskHandoffText} onClick={() => void copyHandoff()}>Copy Markdown</button>
+                              <button type="button" className="btn btn-secondary btn-sm" disabled={!taskHandoffText} onClick={downloadHandoff}>Download Markdown</button>
+                            </div>
+                            {!taskHandoffText && <span className="btn-hint">Preview the handoff first to copy or download it.</span>}
+                            {taskHandoffText && <details className="disclosure" open><summary>Handoff preview</summary><pre className="code" style={{ marginTop: 8 }}>{taskHandoffText}</pre></details>}
+                          </>
+                        )}
+                      </article>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+        </section>
+
+        {/* ---------------- Right: build ---------------- */}
+        <section className="ws-col" aria-labelledby="h-build">
+          <div className="ws-col-head"><h2 className="ws-col-title" id="h-build">Build</h2></div>
+          <div className="ws-col-body" style={{ display: "flex", flexDirection: "column", gap: 24 }}>
+            <Readiness title={activeScopeTotal > 0 && locked.length === activeScopeTotal ? "Ready to build" : "Build readiness"}
+              approved={locked.length} total={activeScopeTotal} segments={segments} summary={readinessSummary} noun="locked">
+              {isEngineer && (
+                <div className="stack" data-testid="scope-build" style={{ gap: 6, marginTop: 4 }}>
+                  <button type="button" className="btn btn-primary btn-sm" style={{ alignSelf: "flex-start" }}
+                    disabled={!selectedBuildItems.length || buildRunning} aria-busy={buildRunning} aria-describedby="build-hint"
+                    onClick={() => void startAutomationBuild()}>
+                    <BusyLabel busy={buildRunning} idle="Build and test" working="Building…" />
+                  </button>
+                  {!buildRunning && <span className="btn-hint" id="build-hint">{selectedBuildItems.length ? `Builds from ${selectedBuildItems.length} selected locked requirement${selectedBuildItems.length === 1 ? "" : "s"}.` : "Tick “Select for build” on locked requirements to include them."}</span>}
+                  {buildError && <p role="alert" className="inline-error">{buildError}</p>}
+                  {automationBuild && (
+                    <p role="status" className="t-small" style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                      <span className={`dot ${automationBuild.status === "succeeded" ? "dot-ok" : automationBuild.status === "failed" ? "dot-warn" : "dot-off"}`} />
+                      {BUILD_LABEL[automationBuild.status]}{totalChecks > 0 && automationBuild.status === "succeeded" ? ` · ${passedChecks} of ${totalChecks} checks passed` : ""}
+                    </p>
+                  )}
+                  {automationBuild?.status === "failed" && automationBuild.error_message && <p className="inline-error">{automationBuild.error_message}</p>}
+                  {automationBuild?.status === "outdated" && <p className="btn-hint">Locked requirements changed after this build. Build again to include the latest wording.</p>}
+                </div>
+              )}
+            </Readiness>
+
+            <div className="ws-divider" />
+
+            <div className="ws-section" style={{ gap: 16 }}>
+              <span style={{ fontSize: 13, fontWeight: 600 }}>Automation preview</span>
+              <FlowPreview trigger={flow.trigger} conditions={flow.conditions} actions={flow.actions} />
+              <p className="btn-hint">{flowEmpty ? "The preview fills in as requirements describe a trigger, conditions and actions." : "Dashed steps join the build once their requirement is locked."}</p>
+            </div>
+
+            <div className="ws-divider" />
+
+            <section className="ws-section" data-testid="working-preview" aria-labelledby="h-try">
+              <h3 id="h-try" style={{ fontSize: 13, fontWeight: 600 }}>Try the automation</h3>
+              {!automationBuild && <p className="t-small muted">Build and test a locked requirement first. Then you can run it here with sample data.</p>}
+              {automationBuild?.status === "outdated" && <p role="status" className="t-small muted">This build is out of date because locked requirements changed. Build again to try it.</p>}
+              {buildRunning && <p role="status" className="t-small muted">Building and testing. You can try it once the checks pass.</p>}
+              {automationBuild?.status === "failed" && <p role="status" className="t-small" style={{ color: "var(--danger)" }}>Not available because the build failed.</p>}
+              {automationBuild?.status === "succeeded" && (
+                <>
+                  <p className="btn-hint">Sample data only. Runs go to a stand-in system, never a real customer one.</p>
+                  <div className="field">
+                    <label className="field-label" htmlFor="preview-lead">Preview lead JSON</label>
+                    <textarea id="preview-lead" className="textarea mono" value={previewLead} onChange={e => setPreviewLead(e.target.value)} />
+                  </div>
+                  <button type="button" className="btn btn-primary btn-sm" style={{ alignSelf: "flex-start" }} aria-busy={previewBusy} onClick={() => { if (!previewBusy) void runBuildPreview(); }}>
+                    <BusyLabel busy={previewBusy} idle="Run automation preview" working="Running…" />
+                  </button>
+                  {previewError && <p role="alert" className="inline-error">{previewError}</p>}
+                  {previewRuns.length > 0 ? (
+                    <ul data-testid="preview-results" style={{ listStyle: "none", margin: 0, padding: 0, display: "flex", flexDirection: "column", gap: 8 }}>
+                      {previewRuns.map(run => (
+                        <li key={run.id} className="card" style={{ padding: 12, gap: 6 }}>
+                          <span className="t-small" style={{ fontWeight: 600 }}>{RUN_LABEL[run.status]}{run.completed_at ? ` · ${new Date(run.completed_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}` : ""}</span>
+                          {run.error_message && <span className="inline-error">{run.error_message}</span>}
+                          <details className="disclosure"><summary>What happened</summary><pre className="code" style={{ marginTop: 8 }}>{JSON.stringify(run.result, null, 2)}</pre></details>
+                        </li>
+                      ))}
+                    </ul>
+                  ) : <p className="t-small muted">No runs yet. Edit the sample above and run it.</p>}
+                </>
+              )}
+              {latestOutcome?.outcome && (
+                <div className="notice notice-info" data-testid="preview-summary" style={{ flexDirection: "column", gap: 4 }}>
+                  <span style={{ fontWeight: 600 }}>Latest result</span>
+                  <span>{latestOutcome.outcome.label}</span>
+                  <span className="btn-hint">Stand-in system receipt: {latestOutcome.outcome.receipt}</span>
+                </div>
+              )}
+            </section>
+
+            {automationBuild?.status === "succeeded" && appPreviews.length > 0 && (
+              <section className="ws-section" data-testid="generated-app-preview">
+                <div className="ws-divider" />
+                <h3 style={{ fontSize: 13, fontWeight: 600 }}>Clickable preview</h3>
+                <p className="btn-hint">Generated from the locked requirement. Sample data only.</p>
+                <div className="field">
+                  <label className="field-label" htmlFor="preview-version">Version</label>
+                  <select id="preview-version" className="select" aria-label="Preview version" value={selectedPreviewVersion}
+                    onChange={e => { setSelectedPreviewVersion(e.target.value); window.localStorage.setItem(`tellsmith-preview-version:${automationBuild.id}`, e.target.value); }}>
+                    {appPreviews.map(version => <option key={version.id} value={version.version}>Version {version.version}{version.version === appPreview?.version ? " · current" : ""}</option>)}
+                  </select>
+                </div>
+                {activeAppPreview && (
+                  <>
+                    <p className="btn-hint">Form fields: {activeAppPreview.preview_fields.join(", ") || "not recorded"}{activeAppPreview.change_request_id ? " · made from a change request" : ""}</p>
+                    <iframe title={`Generated lead intake preview version ${activeAppPreview.version}`} sandbox="allow-forms allow-scripts allow-same-origin"
+                      src={`${apiBaseUrl}${activeAppPreview.preview_url}`} style={{ width: "100%", minHeight: 560, border: "1px solid var(--gray-200)", borderRadius: 10 }} />
+                    {activeAppPreview.version === appPreview?.version && (
+                      <>
+                        <div className="field">
+                          <label className="field-label" htmlFor="change-request">Request a change</label>
+                          <textarea id="change-request" className="textarea" aria-label="Preview change request" value={changeRequestText} onChange={e => setChangeRequestText(e.target.value)}
+                            placeholder="For example: Add a company field to the lead intake form." />
+                        </div>
+                        <button type="button" className="btn btn-secondary btn-sm" style={{ alignSelf: "flex-start" }} disabled={!changeRequestText.trim()} aria-busy={changeRequestBusy}
+                          onClick={() => { if (!changeRequestBusy) void submitPreviewChangeRequest(); }}>
+                          <BusyLabel busy={changeRequestBusy} idle="Request change" working="Sending…" />
+                        </button>
+                        {!changeRequestText.trim() && <span className="btn-hint">Describe the change to send it.</span>}
+                        {changeRequestError && <p role="alert" className="inline-error">{changeRequestError}</p>}
+                        {changeRequests.length > 0 && (
+                          <ul data-testid="preview-change-requests" style={{ listStyle: "none", margin: 0, padding: 0, display: "flex", flexDirection: "column", gap: 8 }}>
+                            {changeRequests.map(requestItem => (
+                              <li key={requestItem.id} className="card" style={{ padding: 12, gap: 8 }}>
+                                <span className="t-small"><span className="badge badge-neutral" style={{ marginRight: 8 }}>{humanize(requestItem.status)}</span>{requestItem.request_text}</span>
+                                {requestItem.status === "open" && <button type="button" className="btn btn-secondary btn-sm" style={{ alignSelf: "flex-start" }} disabled={changeRequestBusy} onClick={() => void applyPreviewChangeRequest(requestItem)}>Apply supported change</button>}
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                      </>
+                    )}
+                  </>
+                )}
+              </section>
+            )}
+            {automationBuild?.status === "succeeded" && appPreview?.status === "outdated" && (
+              <section className="ws-section" data-testid="generated-app-preview">
+                <p role="status" className="notice notice-warning">The clickable preview is out of date because the locked requirements changed. Build again to refresh it.</p>
+              </section>
+            )}
+          </div>
+        </section>
+      </main>
+
+      <DiagnosticsDrawer summary={diagSummary} tone={diagTone}>
+        <DiagRow label="Meeting" detail={selected ? `Meeting ${SESSION_LABEL[selected.status]}${join ? " · you’re connected" : ""}` : "No meeting open"} tone={selected?.status === "active" ? "ok" : "off"} status={selected?.status === "active" ? "Normal" : "Idle"} />
+        <DiagRow label="Transcript" detail={lastLine ? `${transcript.length} lines · last at ${new Date(lastLine.occurred_at).toLocaleTimeString()}` : "No lines yet"} tone={transcript.length ? "ok" : "off"} status={transcript.length ? "Normal" : "Waiting"} />
+        <DiagRow label="Voice assistant" detail={agent === "disabled" ? "Unavailable on this workspace" : `Currently ${agentLabel}`} tone={agent === "failed" ? "warn" : agent === "disabled" || agent === "off" ? "off" : "ok"} status={agent === "failed" ? "Needs attention" : humanize(agentLabel)} />
+        <DiagRow label="Build" detail={automationBuild ? `${BUILD_LABEL[automationBuild.status]}${totalChecks ? ` · ${passedChecks} of ${totalChecks} checks passed` : ""}` : "Not built yet"} tone={automationBuild?.status === "failed" ? "warn" : automationBuild?.status === "succeeded" ? "ok" : "off"} status={automationBuild?.status === "failed" ? "Needs attention" : automationBuild ? "Normal" : "Idle"} />
+        {(error || voiceError) && <DiagRow label="Last problem" detail={error || voiceError} tone="warn" status="Needs attention" />}
+        <details className="disclosure" style={{ paddingTop: 12, borderTop: "1px solid var(--gray-200)" }}>
+          <summary>Recent activity</summary>
+          {events.length === 0 ? <p className="t-small muted" style={{ marginTop: 8 }}>Nothing has happened in this meeting yet.</p> : (
+            <ul data-testid="activity-feed" style={{ margin: "8px 0 0", paddingLeft: 18 }} className="t-small">
+              {summarizeEvents(events).map(row => <li key={row.key} style={row.tone === "warning" ? { color: "var(--warning)" } : undefined}>{row.label}{row.count > 1 ? ` ×${row.count}` : ""}</li>)}
+            </ul>
+          )}
+        </details>
+      </DiagnosticsDrawer>
+
+      {/* ---------------- Notes sheet ---------------- */}
+      {notesOpen && selected && (
+        <>
+          <div className="sheet-backdrop" onClick={() => setNotesOpen(false)} />
+          <div className="sheet" role="dialog" aria-modal="true" aria-labelledby="h-notes">
+            <div className="sheet-head">
+              <h2 id="h-notes" className="t-title">Draft from notes</h2>
+              <button type="button" className="btn btn-ghost btn-sm" style={{ marginLeft: "auto" }} aria-label="Close" onClick={() => setNotesOpen(false)}><IconX /></button>
+            </div>
+            <div className="sheet-body">
+              <p className="t-small muted">Paste what the client said. Every drafted requirement must quote this text exactly, and suggested acceptance criteria are marked as suggestions.</p>
+              <div className="field">
+                <label className="field-label" htmlFor="source-id">Source identifier (optional)</label>
+                <input id="source-id" className="input" maxLength={128} value={sourceId} onChange={e => setSourceId(e.target.value)} placeholder="For example: kickoff-notes" />
+                <span className="field-hint">A short label so you can tell these notes apart later.</span>
+              </div>
+              <div className="field">
+                <label className="field-label" htmlFor="source-text">Conversation text</label>
+                <textarea id="source-text" className="textarea" required maxLength={20000} rows={8} value={sourceText} onChange={e => setSourceText(e.target.value)} placeholder="Paste the client’s requirements or notes." />
+              </div>
+              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                <button type="button" className="btn btn-primary btn-sm" style={{ alignSelf: "flex-start" }} disabled={!sourceText.trim()} aria-busy={analysisBusy}
+                  onClick={() => { if (!analysisBusy) void analyze(); }}>
+                  <BusyLabel busy={analysisBusy} idle="Draft requirements" working="Drafting…" />
+                </button>
+                {!sourceText.trim() && <span className="btn-hint">Paste some notes to draft from them.</span>}
+              </div>
+              {analysisRunState && (
+                <p role="status" className="t-small muted">Analysis run {ANALYSIS_LABEL[analysisRunState.status]} · attempt {analysisRunState.attempts} of {analysisRunState.max_attempts}</p>
+              )}
+              {!!analysisHistory.length && (
+                <details className="disclosure">
+                  <summary>Analysis run history</summary>
+                  <ul style={{ listStyle: "none", margin: "8px 0 0", padding: 0, display: "flex", flexDirection: "column", gap: 6 }}>
+                    {analysisHistory.map(run => (
+                      <li key={run.id} className="t-small" style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                        <span style={{ flex: "1 1 auto" }}>{humanize(ANALYSIS_LABEL[run.status])} · {new Date(run.created_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</span>
+                        {(run.status === "queued" || run.status === "running") && <button type="button" className="btn btn-ghost btn-sm" onClick={() => void updateAnalysisRun(run.id, cancelAnalysisRun)}>Cancel</button>}
+                        {run.status === "failed" && <button type="button" className="btn btn-ghost btn-sm" onClick={() => void updateAnalysisRun(run.id, retryAnalysisRun)}>Retry</button>}
+                        {run.status === "succeeded" && run.result && <button type="button" className="btn btn-ghost btn-sm" onClick={() => { setAnalysisRunState(run); setAnalysis(run.result); }}>Open result</button>}
+                      </li>
+                    ))}
+                  </ul>
+                </details>
+              )}
+              {analysis && (
+                <div className="stack" data-testid="text-analysis-result">
+                  <h3 className="t-title">{analysis.clarification_needed ? "Questions to settle first" : "Drafted from your notes"}</h3>
+                  {!!analysis.clarification_questions.length && <ul className="t-small" style={{ margin: 0, paddingLeft: 18 }}>{analysis.clarification_questions.map(q => <li key={q}>{q}</li>)}</ul>}
+                  {analysis.automation_spec && (
+                    <article className="card" data-testid="automation-spec">
+                      <span className="cap">Automation outline · sample data</span>
+                      <h4 className="card-title">{analysis.automation_spec.name}</h4>
+                      <dl className="t-small" style={{ margin: 0, display: "grid", gridTemplateColumns: "110px minmax(0,1fr)", gap: "6px 12px" }}>
+                        <dt className="muted">Trigger</dt><dd style={{ margin: 0 }}>{String(analysis.automation_spec.trigger.event ?? analysis.automation_spec.trigger.type ?? "Not specified")}</dd>
+                        <dt className="muted">Required</dt><dd style={{ margin: 0 }}>{analysis.automation_spec.required_fields.join(", ") || "Nothing"}</dd>
+                        <dt className="muted">Routing</dt><dd style={{ margin: 0 }}>{analysis.automation_spec.routing_rules.map(formatAutomationRoute).join(", ") || "Not specified"}</dd>
+                        <dt className="muted">Actions</dt><dd style={{ margin: 0 }}>{analysis.automation_spec.actions.map(a => { const system = resolveAutomationSystem(analysis.automation_spec!, a.system); const endpoint = typeof system?.url === "string" ? ` → ${system.url}` : " (no address yet)"; return `${humanize(String(a.type ?? "action"))} via ${String(a.system ?? "a system")}${endpoint}`; }).join(", ") || "Not specified"}</dd>
+                      </dl>
+                      {analysis.automation_spec.missing_details.length > 0 && (
+                        <div className="notice notice-warning" style={{ flexDirection: "column" }}>
+                          <span style={{ fontWeight: 600 }}>Settle these before exporting</span>
+                          <ul style={{ margin: 0, paddingLeft: 18 }}>{analysis.automation_spec.missing_details.map(d => <li key={d}>{d}</li>)}</ul>
+                        </div>
+                      )}
+                    </article>
+                  )}
+                  {analysis.requirements.map(requirement => (
+                    <article className="card" key={requirement.title}>
+                      <span className="cap">Requirement</span>
+                      <h4 className="card-title">{requirement.title}</h4>
+                      <p className="card-body">{requirement.statement}</p>
+                      {requirement.evidence.length ? requirement.evidence.map((ev, i) => <div key={i} className="quote"><p className="quote-text">“{ev.excerpt}”</p></div>) : <div className="missing">No quote from the notes supports this.</div>}
+                      {requirement.suggested_acceptance_criteria.length > 0 && <p className="btn-hint">Suggested acceptance criteria: {requirement.suggested_acceptance_criteria.join("; ")}</p>}
+                      <button type="button" className="btn btn-secondary btn-sm" style={{ alignSelf: "flex-start" }} disabled={busy} onClick={() => action(async () => {
+                        await createArtifact(selected.id, "requirement", requirement.title, { statement: requirement.statement, suggested_acceptance_criteria: requirement.suggested_acceptance_criteria, evidence: requirement.evidence, automation_spec: analysis.automation_spec ?? null, provenance: { source: "text_analysis", source_id: requirement.evidence[0]?.source_id ?? null } });
+                        setItems(await artifacts(selected.id)); setNotesOpen(false); setTab("approved");
+                      })}>Save proposed requirement</button>
+                    </article>
+                  ))}
+                  {analysis.decisions.map(decision => (
+                    <article className="card" key={decision.title}>
+                      <span className="cap">{decision.kind === "exclusion" ? "Scope exclusion" : decision.kind === "deferred" ? "Deferred decision" : "Decision"}</span>
+                      <h4 className="card-title">{decision.title}</h4>
+                      <p className="card-body">{decision.statement}</p>
+                      {decision.evidence.map((ev, i) => <div key={i} className="quote"><p className="quote-text">“{ev.excerpt}”</p></div>)}
+                      <button type="button" className="btn btn-secondary btn-sm" style={{ alignSelf: "flex-start" }} disabled={busy} onClick={() => action(async () => {
+                        await createArtifact(selected.id, "decision", decision.title, { statement: decision.statement, kind: decision.kind, evidence: decision.evidence, provenance: { source: "text_analysis", kind: decision.kind, source_id: decision.evidence[0]?.source_id ?? null } });
+                        setItems(await artifacts(selected.id)); setNotesOpen(false); setTab("approved");
+                      })}>Save proposed decision</button>
+                    </article>
+                  ))}
+                </div>
+              )}
+              <form className="stack" style={{ paddingTop: 16, borderTop: "1px solid var(--gray-200)" }}
+                onSubmit={e => { e.preventDefault(); void action(async () => { await createArtifact(selected.id, kind, title); setTitle(""); setItems(await artifacts(selected.id)); setNotesOpen(false); setTab("approved"); }); }}>
+                <h3 className="t-title">Or add one by hand</h3>
+                <div className="field">
+                  <label className="field-label" htmlFor="draft-type">Type</label>
+                  <select id="draft-type" className="select" value={kind} onChange={e => setKind(e.target.value as "requirement" | "decision")}><option value="requirement">Requirement</option><option value="decision">Decision</option></select>
+                </div>
+                <div className="field">
+                  <label className="field-label" htmlFor="draft-title">Draft title</label>
+                  <input id="draft-title" className="input" required maxLength={200} value={title} onChange={e => setTitle(e.target.value)} />
+                </div>
+                <button type="submit" className="btn btn-secondary btn-sm" style={{ alignSelf: "flex-start" }} >Add draft</button>
+              </form>
+            </div>
+          </div>
+        </>
+      )}
+    </div>
+  );
 }

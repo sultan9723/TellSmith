@@ -1,1 +1,7 @@
-export default function Loading() { return <main className="workspace"><p role="status">Loading live workspace…</p></main>; }
+export default function Loading() {
+  return (
+    <main style={{ minHeight: "100vh", display: "grid", placeItems: "center" }}>
+      <p role="status" className="muted">Opening the live workspace…</p>
+    </main>
+  );
+}
