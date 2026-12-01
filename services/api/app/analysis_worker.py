@@ -230,7 +230,7 @@ async def process_automation_build(build_id: uuid.UUID, owner: str | None = None
         item_ids = [uuid.UUID(str(value)) for value in build.selected_scope_item_ids]
         items = db.scalars(select(ScopeItem).where(ScopeItem.id.in_(item_ids))).all()
         if not session or len(items) != len(item_ids) or any(item.status not in BUILDABLE_SCOPE_STATUSES or item.live_session_id != session.id for item in items):
-            raise RuntimeError("Selected scope is no longer locked and authorized.")
+            raise RuntimeError("Selected scope is no longer approved and authorized.")
         current_items = sorted(items, key=lambda item: str(item.id))
         current_snapshot = {"session_id": str(session.id), "project_id": str(session.project_id), "items": [
             {"id": str(item.id), "kind": item.kind, "title": item.title, "body": item.body,
@@ -241,7 +241,7 @@ async def process_automation_build(build_id: uuid.UUID, owner: str | None = None
         if payload_hash(current_snapshot) != build.scope_hash:
             raise RuntimeError("Selected scope changed; this build is outdated.")
         if not build_scope_is_current(db, build):
-            raise RuntimeError("Selected scope is no longer locked and authorized.")
+            raise RuntimeError("Selected scope is no longer approved and authorized.")
         workflow = n8n_workflow(build.specification, None, {"tellsmith_build_id": str(build.id), "tellsmith_scope_hash": build.scope_hash})
         workflow_hash = workflow_content_hash(workflow)
         # Builds created before the canonical-import hash was introduced used
@@ -269,7 +269,7 @@ async def process_automation_build(build_id: uuid.UUID, owner: str | None = None
                 raise RuntimeError("Retry requires reconciliation before dispatch.")
             db.refresh(build)
             if build.status == "cancelled" or build.lease_owner != owner or not build_scope_is_current(db, build):
-                raise RuntimeError("Selected scope is no longer locked and authorized.")
+                raise RuntimeError("Selected scope is no longer approved and authorized.")
             build.agent_observability = {**build.agent_observability, "retry_reconciliation": reconciled}
             db.commit()
         if not workflow_id:
@@ -303,7 +303,7 @@ async def process_automation_build(build_id: uuid.UUID, owner: str | None = None
                     or not current.lease_expires_at or current.lease_expires_at <= utcnow()):
                 return
             if not build_scope_is_current(db, current):
-                raise RuntimeError("Selected scope is no longer locked and authorized.")
+                raise RuntimeError("Selected scope is no longer approved and authorized.")
             current.status = "testing"
             current.lease_expires_at = utcnow() + timedelta(seconds=BUILD_LEASE_SECONDS)
             current.test_results = results
@@ -331,7 +331,7 @@ async def process_automation_build(build_id: uuid.UUID, owner: str | None = None
                     or current.lease_expires_at <= utcnow()):
                 return
             if not build_scope_is_current(db, current):
-                raise RuntimeError("Selected scope is no longer locked and authorized.")
+                raise RuntimeError("Selected scope is no longer approved and authorized.")
             current.status = "succeeded" if all(value.get("passed") for value in results.values()) else "failed"
             current.completed_at = utcnow()
             current.lease_owner = None
@@ -391,7 +391,7 @@ def _finish_build_error(current: AutomationBuild, exc: Exception) -> None:
     rate_limited = (current.execution_mode == "agent"
                     and current.error_code == "provider_rate_limited"
                     and observed.get("stop_reason") == "provider_rate_limited")
-    is_outdated = "outdated" in str(exc).lower() or "no longer locked" in str(exc).lower()
+    is_outdated = "outdated" in str(exc).lower() or "no longer approved" in str(exc).lower()
     from app.build_recovery import RecoveryBlocked
     uncertain = isinstance(exc, RecoveryBlocked) or current.error_code == "external_outcome_unknown" or bool(observed.get("pending_case"))
     if current.status == "cancelled":
@@ -405,7 +405,7 @@ def _finish_build_error(current: AutomationBuild, exc: Exception) -> None:
         observed["stop_reason"] = "external_outcome_unknown"
     elif not rate_limited or is_outdated:
         current.error_code = "scope_outdated" if is_outdated else "build_failed"
-        current.error_message = ("Selected scope is no longer locked or authorized." if is_outdated
+        current.error_message = ("Selected scope is no longer approved or authorized." if is_outdated
                                  else "Build verification failed; inspect safe server diagnostics.")
     if current.execution_mode == "agent":
         current.agent_observability = {**observed,

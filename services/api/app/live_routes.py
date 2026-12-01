@@ -683,11 +683,14 @@ def approve_scope_item(item_id: uuid.UUID, context: CsrfProtectedSession, db: Db
         raise HTTPException(status_code=409, detail="Resolve the cited evidence before approving this item")
     if item.status == "rejected":
         raise HTTPException(status_code=409, detail="Rejected items must be explicitly re-proposed")
-    if item.status != "locked":
-        raise HTTPException(status_code=409, detail="Lock this item before approving it")
+    if item.status not in {"proposed", "locked"}:
+        raise HTTPException(status_code=409, detail="Only proposed requirements can be approved")
     item.status = "approved"
     item.approved_by_user_id = context.user.id
     item.approved_at = datetime.now(timezone.utc)
+    if item.locked_at is None:
+        item.locked_by_user_id = context.user.id
+        item.locked_at = item.approved_at
     item.updated_at = item.approved_at
     event(db, session, context.user.id, "scope.item.approved", {"item_id": str(item.id)})
     db.commit()

@@ -126,10 +126,10 @@ class TranscriptLine(Base):
     session: Mapped[LiveSession] = relationship(back_populates="transcript_lines")
 
 
-# Statuses that may authorize a build. Approval follows locking, so an approved item
-# is still build-authorized; without this an approval would silently drop the item
-# out of every build precondition.
-BUILDABLE_SCOPE_STATUSES = frozenset({"locked", "approved"})
+# The only status that authorizes a build. Approving a requirement is what selects
+# it for the build, so "approved" and "buildable" are the same thing; keeping it a
+# named constant stops the four precondition sites from drifting apart.
+BUILDABLE_SCOPE_STATUSES = frozenset({"approved"})
 
 
 class ScopeItem(Base):

@@ -4,7 +4,7 @@ import { use, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { LiveKitRoom, RoomAudioRenderer, VideoTrack, useTracks, useParticipants, useLocalParticipant, useConnectionState } from "@livekit/components-react";
 import { Track } from "livekit-client";
-import { ApiError, AnalysisRun, Artifact, AutomationAppPreview, AutomationBuild, AutomationPreviewChangeRequest, AutomationPreviewRun, AutomationSpec, DevelopmentTask, LiveJoin, LiveSession, ScopeItem, TranscriptLine, TextAnalysis, apiBaseUrl, request, analysisRun, analysisRuns, artifactDetail, artifacts, analyzeText, approveArtifact, automationExport, executeAutomation, cancelAnalysisRun, confirmTaskCriteria, createArtifact, createDevelopmentTask, createLiveSession, developmentTasks, joinLiveSession, leaveLiveSession, retryAnalysisRun, taskDetail, taskHandoff, bindEngineer, scopeItems, transcriptLines, lockScopeItem, rejectScopeItem, reproposeScopeItem, extractScope, updateScopeItem, createScopeItem, createAutomationBuild, automationBuild as getAutomationBuild, automationPreviewRuns, createAutomationPreview, automationAppPreviews, previewChangeRequests, createPreviewChangeRequest, applyPreviewChange } from "@/lib/api";
+import { ApiError, AnalysisRun, Artifact, AutomationAppPreview, AutomationBuild, AutomationPreviewChangeRequest, AutomationPreviewRun, AutomationSpec, CompiledSpecElement, CompiledSpecPreview, DevelopmentTask, LiveJoin, LiveSession, ScopeItem, TranscriptLine, TextAnalysis, apiBaseUrl, request, compiledSpec, analysisRun, analysisRuns, artifactDetail, artifacts, analyzeText, approveArtifact, approveScopeItem, automationExport, executeAutomation, cancelAnalysisRun, confirmTaskCriteria, createArtifact, createDevelopmentTask, createLiveSession, developmentTasks, joinLiveSession, leaveLiveSession, retryAnalysisRun, taskDetail, taskHandoff, bindEngineer, scopeItems, transcriptLines, rejectScopeItem, reproposeScopeItem, extractScope, updateScopeItem, createAutomationBuild, automationBuild as getAutomationBuild, automationPreviewRuns, createAutomationPreview, automationAppPreviews, previewChangeRequests, createPreviewChangeRequest, applyPreviewChange } from "@/lib/api";
 import { mergeAnalysisRuns, upsertAnalysisRun } from "@/lib/analysis-history";
 import { normalizePreviewFields } from "@/lib/preview-versions";
 import { scopeExtractionState, type ScopeExtractionResult } from "@/lib/scope-extraction";
@@ -55,7 +55,7 @@ const RUN_LABEL: Record<AutomationPreviewRun["status"], string> = { queued: "Que
 const ANALYSIS_LABEL: Record<AnalysisRun["status"], string> = { queued: "queued", running: "in progress", succeeded: "finished", failed: "failed", cancelled: "cancelled" };
 const KIND_LABEL: Record<ScopeItem["kind"], string> = { problem: "Problem", proposal: "Proposal", question: "Open question" };
 
-type Tab = "proposed" | "evidence" | "locked" | "approved";
+type Tab = "proposed" | "approved";
 
 function MeetingControls({ leave }: { leave: () => void }) {
   const { localParticipant, isMicrophoneEnabled, isCameraEnabled, isScreenShareEnabled } = useLocalParticipant();
@@ -144,14 +144,9 @@ export default function LiveWorkspace({ params }: { params: Promise<{ projectId:
   const [editingScopeBody, setEditingScopeBody] = useState("");
   const [editingScopeKind, setEditingScopeKind] = useState<ScopeItem["kind"]>("proposal");
   const [editingScopeConfiguration, setEditingScopeConfiguration] = useState("{}");
-  const [solutionFormOpen, setSolutionFormOpen] = useState(false);
-  const [solutionTitle, setSolutionTitle] = useState("Lead intake routing");
-  const [solutionBody, setSolutionBody] = useState("Validate inbound leads, route supported regions, and record the mock CRM receipt.");
-  const [solutionConfiguration, setSolutionConfiguration] = useState("{\n  \"automation_pattern\": \"lead_validation_routing\",\n  \"name\": \"Lead intake routing\",\n  \"trigger\": {\"type\": \"web_form\"},\n  \"required_fields\": [\"name\", \"email\", \"region\"],\n  \"routing_rules\": [\n    {\"condition\": \"region == \\\"North America\\\"\", \"action\": \"route to north-america\"},\n    {\"condition\": \"region == \\\"Europe\\\"\", \"action\": \"route to eu\"},\n    {\"condition\": \"region not in [\\\"North America\\\", \\\"Europe\\\"]\", \"action\": \"reject unsupported region\"}\n  ],\n  \"systems\": [{\"name\": \"mock-crm\", \"kind\": \"crm\", \"url\": \"http://mock-crm:8080/v1/updates\"}],\n  \"actions\": [{\"type\": \"http_post\", \"method\": \"POST\", \"system\": \"mock-crm\"}],\n  \"field_mappings\": [{\"source\": \"name\", \"target\": \"name\"}, {\"source\": \"email\", \"target\": \"email\"}, {\"source\": \"region\", \"target\": \"region\"}],\n  \"failure_behavior\": \"Record CRM failures and stop without blind retries.\"\n}");
-  const [solutionEvidenceIds, setSolutionEvidenceIds] = useState("");
-  const [solutionError, setSolutionError] = useState("");
-  const [selectedBuildItems, setSelectedBuildItems] = useState<string[]>([]);
   const [automationBuild, setAutomationBuild] = useState<AutomationBuild | null>(null);
+  const [compiled, setCompiled] = useState<CompiledSpecPreview | null>(null);
+  const [specOpen, setSpecOpen] = useState(false);
   const [previewRuns, setPreviewRuns] = useState<AutomationPreviewRun[]>([]);
   const [previewLead, setPreviewLead] = useState('{"name":"Ada Lovelace","email":"ada@example.com","region":"NA"}');
   const [previewBusy, setPreviewBusy] = useState(false);
@@ -327,6 +322,22 @@ export default function LiveWorkspace({ params }: { params: Promise<{ projectId:
     timer = setTimeout(poll, 500);
     return () => { cancelled = true; clearTimeout(timer); };
   }, [activeRunId, activeRunStatus, selectedId]);
+  // Recompile the preview whenever the approved set changes, so the build column
+  // shows what would actually be built before anyone commits to building it.
+  const approvedKey = scope.filter(item => item.status === "approved").map(item => item.id).join(",");
+  useEffect(() => {
+    let cancelled = false;
+    const sessionId = selectedId;
+    void (async () => {
+      if (!sessionId) { if (!cancelled) setCompiled(null); return; }
+      try {
+        const preview = await compiledSpec(sessionId);
+        if (!cancelled && selectedIdRef.current === sessionId) setCompiled(preview);
+      } catch { if (!cancelled) setCompiled(null); }
+    })();
+    return () => { cancelled = true; };
+  }, [selectedId, approvedKey]);
+
   useEffect(() => {
     if (!notesOpen) return;
     const onKey = (event: KeyboardEvent) => { if (event.key === "Escape") setNotesOpen(false); };
@@ -472,22 +483,11 @@ export default function LiveWorkspace({ params }: { params: Promise<{ projectId:
       setEditingScopeId(null);
     } catch (e) { setScopeError(friendlyError(e, "Couldn’t save your changes.")); }
   }
-  async function addProposedSolution() {
-    if (!selected || !isEngineer) return;
-    setSolutionError("");
-    try {
-      const configuration = JSON.parse(solutionConfiguration) as Record<string, unknown>;
-      const evidence_line_ids = solutionEvidenceIds.split(",").map(value => value.trim()).filter(Boolean);
-      const created = await createScopeItem(selected.id, { kind: "proposal", title: solutionTitle.trim(), body: solutionBody.trim(), evidence_line_ids, configuration });
-      setScope(old => [...old, created]);
-      setSolutionFormOpen(false);
-    } catch (e) { setSolutionError(e instanceof SyntaxError ? "The configuration must be valid JSON." : friendlyError(e, "Couldn’t save the proposed solution.")); }
-  }
   async function startAutomationBuild() {
-    if (!selected || !selectedBuildItems.length) return;
+    if (!selected || !scope.some(item => item.status === "approved")) return;
     setBuildError("");
     try {
-      const build = await createAutomationBuild(selected.id, selectedBuildItems);
+      const build = await createAutomationBuild(selected.id, scope.filter(item => item.status === "approved").map(item => item.id));
       setAutomationBuild(build);
       setPreviewRuns([]);
       const poll = async () => {
@@ -590,18 +590,16 @@ export default function LiveWorkspace({ params }: { params: Promise<{ projectId:
   const isEngineer = Boolean(selected?.engineer_user_id);
   const proposed = scope.filter(item => item.status === "proposed");
   const needsEvidence = scope.filter(item => item.status === "needs_evidence");
-  const locked = scope.filter(item => item.status === "locked");
+  const approvedScope = scope.filter(item => item.status === "approved");
   const dropped = scope.filter(item => item.status === "rejected");
   const tabs = [
     { id: "proposed" as const, label: "Proposed", count: proposed.length },
-    { id: "evidence" as const, label: "Needs evidence", count: needsEvidence.length },
-    { id: "locked" as const, label: "Locked", count: locked.length },
-    { id: "approved" as const, label: "Approved", count: items.filter(item => item.status === "approved").length },
+    { id: "approved" as const, label: "Approved", count: approvedScope.length },
   ];
-  const visibleScope = tab === "proposed" ? proposed : tab === "evidence" ? needsEvidence : tab === "locked" ? locked : [];
+  const visibleScope = tab === "proposed" ? proposed : approvedScope;
 
-  const activeScopeTotal = proposed.length + needsEvidence.length + locked.length;
-  const segments: ("ok" | "wait" | "warn")[] = [...locked.map(() => "ok" as const), ...proposed.map(() => "wait" as const), ...needsEvidence.map(() => "warn" as const)];
+  const activeScopeTotal = proposed.length + needsEvidence.length + approvedScope.length;
+  const segments: ("ok" | "wait" | "warn")[] = [...approvedScope.map(() => "ok" as const), ...proposed.map(() => "wait" as const), ...needsEvidence.map(() => "warn" as const)];
   const readinessSummary = activeScopeTotal === 0
     ? "Nothing to build yet. Requirements appear as the client describes what they need."
     : [proposed.length && `${proposed.length} waiting for the client`, needsEvidence.length && `${needsEvidence.length} need${needsEvidence.length === 1 ? "s" : ""} evidence`].filter(Boolean).join(" · ") || "Every requirement is locked.";
@@ -610,14 +608,38 @@ export default function LiveWorkspace({ params }: { params: Promise<{ projectId:
   // Automation preview: derived from structured configuration on requirements.
   const flow = (() => {
     const trigger: FlowStep[] = []; const conditions: FlowStep[] = []; const actions: FlowStep[] = [];
-    for (const item of [...locked, ...proposed, ...needsEvidence]) {
+    // Approved steps come from the server's compiled spec, so what is previewed is
+    // what would be built, with the provenance the compiler recorded.
+    const spec = compiled?.specification;
+    const fromCompiled = (element: CompiledSpecElement) => {
+      const line = element.evidence_line_ids?.[0] ? lineByLineId.get(element.evidence_line_ids[0]) : undefined;
+      return {
+        state: "on" as FlowStep["state"], pendingLabel: "Not approved", pendingTone: "neutral" as FlowStep["pendingTone"],
+        from: line ? clock(line.occurred_at) : undefined, onFrom: line ? () => focusLine(line.line_id) : undefined,
+      };
+    };
+    if (spec) {
+      spec.trigger.forEach((element, i) => {
+        const what = String(element.event ?? element.type ?? "request");
+        trigger.push({ key: `spec-t${i}`, label: `When: ${humanize(what).toLowerCase()}`, detail: typeof spec.name === "string" ? spec.name : undefined, ...fromCompiled(element) });
+      });
+      const required = spec.fields.filter(field => field.required && typeof field.name === "string").map(field => String(field.name));
+      if (required.length) conditions.push({ key: "spec-f", label: "Has the required details", detail: Array.from(new Set(required)).join(", "), ...fromCompiled(spec.fields[0]) });
+      spec.conditions.forEach((element, i) => conditions.push({ key: `spec-r${i}`, label: formatAutomationRoute(element), ...fromCompiled(element) }));
+      spec.actions.forEach((element, i) => actions.push({
+        key: `spec-a${i}`, label: `${humanize(String(element.type ?? "action"))}${element.system ? ` · ${String(element.system)}` : ""}`,
+        detail: i === spec.actions.length - 1 && typeof spec.failure_behavior === "string" ? spec.failure_behavior : undefined, ...fromCompiled(element),
+      }));
+    }
+    // Requirements not yet approved show as pending so the engineer can see what
+    // would join the build next. They are not part of the compiled spec.
+    for (const item of [...proposed, ...needsEvidence]) {
       const config = item.configuration ?? {};
-      const on = item.status === "locked";
       const ev = item.evidence[0];
       const line = ev?.line_id ? lineByLineId.get(ev.line_id) : undefined;
       const common = {
-        state: (on ? "on" : "pending") as FlowStep["state"],
-        pendingLabel: item.status === "needs_evidence" ? "Needs evidence" : "Not locked", pendingTone: (item.status === "needs_evidence" ? "warning" : "neutral") as FlowStep["pendingTone"],
+        state: "pending" as FlowStep["state"],
+        pendingLabel: item.status === "needs_evidence" ? "Needs evidence" : "Not approved", pendingTone: (item.status === "needs_evidence" ? "warning" : "neutral") as FlowStep["pendingTone"],
         from: line ? clock(line.occurred_at) : undefined, onFrom: line ? () => focusLine(line.line_id) : undefined,
       };
       const trig = config.trigger as Record<string, unknown> | undefined;
@@ -770,25 +792,13 @@ export default function LiveWorkspace({ params }: { params: Promise<{ projectId:
             <div style={{ display: "flex", alignItems: "center", gap: 10, minHeight: 48 }}>
               <h2 className="ws-col-title" id="h-reqs">Requirements</h2>
               <span className="cap">Each one quotes the call.</span>
-              {selected && transcript.length > 0 && (
-                <button type="button" className="btn btn-ghost btn-sm" style={{ marginLeft: "auto" }} disabled={scopeLoading} onClick={() => void runScopeExtraction()}>{scopeLoading ? "Drafting requirements…" : "Draft from transcript"}</button>
-              )}
-              {selected && isEngineer && <button type="button" className="btn btn-ghost btn-sm" onClick={() => { setSolutionError(""); setSolutionFormOpen(value => !value); }}>Add proposed solution</button>}
             </div>
             <ReqTabs tabs={tabs} value={tab} onChange={setTab} label="Requirement status" panelId="req-panel" />
           </div>
           <div className="ws-col-body" id="req-panel" role="tabpanel" aria-labelledby={`tab-req-panel-${tab}`}>
             <div className="ws-reqs-list">
               {scopeError && <p role="alert" className="notice notice-error">{scopeError}</p>}
-              {solutionFormOpen && selected && isEngineer && <form className="card stack" onSubmit={event => { event.preventDefault(); void addProposedSolution(); }}>
-                <div><strong>Add proposed solution</strong><p className="btn-hint">Keep it proposed while you review the configuration. Locking is a separate engineer action.</p></div>
-                <label className="field"><span className="field-label">Title</span><input className="input" value={solutionTitle} onChange={event => setSolutionTitle(event.target.value)} required /></label>
-                <label className="field"><span className="field-label">Details</span><textarea className="textarea" value={solutionBody} onChange={event => setSolutionBody(event.target.value)} required /></label>
-                <label className="field"><span className="field-label">Configuration JSON</span><textarea className="textarea mono" rows={12} value={solutionConfiguration} onChange={event => setSolutionConfiguration(event.target.value)} required /></label>
-                <label className="field"><span className="field-label">Evidence line IDs (comma-separated)</span><input className="input" value={solutionEvidenceIds} onChange={event => setSolutionEvidenceIds(event.target.value)} placeholder="demo-007,demo-009,demo-011,demo-013,demo-016" /></label>
-                {solutionError && <p role="alert" className="notice notice-error">{solutionError}</p>}
-                <div className="card-actions"><button type="submit" className="btn btn-primary btn-sm">Save proposed solution</button><button type="button" className="btn btn-ghost btn-sm" onClick={() => setSolutionFormOpen(false)}>Cancel</button></div>
-              </form>}
+              {needsEvidence.length > 0 && <p role="status" className="notice notice-warning">{needsEvidence.length} requirement{needsEvidence.length === 1 ? " needs" : "s need"} evidence before approval or build.</p>}
               {scopeLoading && <p role="status" aria-live="polite">Drafting requirements from the transcript…</p>}
               {scopeProgress?.failed && <div role="alert" className="notice notice-error"><span>{scopeProgress.message}</span><button type="button" className="btn btn-secondary btn-sm" disabled={scopeLoading} onClick={() => void runScopeExtraction(true)}>Retry</button></div>}
               {selected && !isEngineer && tab !== "approved" && (
@@ -808,7 +818,7 @@ export default function LiveWorkspace({ params }: { params: Promise<{ projectId:
                 <div className="scope-grid" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
                   {visibleScope.map(item => {
                     const quote = quoteFor(item);
-                    const status = item.status === "needs_evidence" ? "evidence" : item.status === "locked" ? "locked" : "proposed";
+                    const status = item.status === "needs_evidence" ? "evidence" : item.status === "approved" ? "approved" : item.status === "locked" ? "locked" : "proposed";
                     const unresolved = unresolvedEvidence(item.configuration);
                     const editing = editingScopeId === item.id;
                     return (
@@ -858,7 +868,7 @@ export default function LiveWorkspace({ params }: { params: Promise<{ projectId:
                             )}
                             {isEngineer && item.status === "proposed" && (
                               <div className="card-actions">
-                                <button type="button" className="btn btn-primary btn-sm" title="Approve and lock this wording for the build" onClick={() => void scopeAction(item, lockScopeItem)}>
+                                <button type="button" className="btn btn-primary btn-sm" title="Approve this requirement for the build" onClick={() => void scopeAction(item, approveScopeItem)}>
                                   <IconCheck />Approve
                                 </button>
                                 <button type="button" className="btn btn-secondary btn-sm" onClick={() => { setEditingScopeId(item.id); setEditingScopeTitle(item.title); setEditingScopeBody(item.body); setEditingScopeKind(item.kind); setEditingScopeConfiguration(JSON.stringify(item.configuration ?? {}, null, 2)); }}>Needs work</button>
@@ -874,15 +884,7 @@ export default function LiveWorkspace({ params }: { params: Promise<{ projectId:
                                 <span className="btn-hint" id={`why-${item.id}`}>Add a supporting quote to approve this.</span>
                               </div>
                             )}
-                            {isEngineer && item.status === "locked" && (
-                              <div className="card-row">
-                                <label className="checkbox">
-                                  <input type="checkbox" checked={selectedBuildItems.includes(item.id)} onChange={e => setSelectedBuildItems(old => e.target.checked ? [...old, item.id] : old.filter(id => id !== item.id))} />
-                                  Select for build
-                                </label>
-                                {item.locked_at && <span className="btn-hint">Locked {new Date(item.locked_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</span>}
-                              </div>
-                            )}
+                            {item.status === "approved" && <span className="badge badge-neutral">Approved for build</span>}
                           </>
                         )}
                       </RequirementCard>
@@ -891,10 +893,9 @@ export default function LiveWorkspace({ params }: { params: Promise<{ projectId:
                   {visibleScope.length === 0 && (
                     <EmptyState icon={<IconList size={18} />} title={
                       tab === "proposed" ? (selected ? "Nothing waiting for review" : "No meeting open")
-                        : tab === "evidence" ? "Every requirement has a quote" : "Nothing locked yet"}>
+                        : "No approved requirements yet"}>
                       {tab === "proposed" ? (selected ? "New requirements appear here as the client describes what they need." : "Open a meeting to see its requirements.")
-                        : tab === "evidence" ? "Anything the client hasn’t clearly said yet lands here."
-                          : "Approve a requirement when the client confirms it. Its wording is then locked for the build."}
+                        : "Approve a requirement when the client confirms it. Approved requirements are compiled for the build."}
                     </EmptyState>
                   )}
                   {dropped.length > 0 && (
@@ -1057,16 +1058,17 @@ export default function LiveWorkspace({ params }: { params: Promise<{ projectId:
         <section className="ws-col" aria-labelledby="h-build">
           <div className="ws-col-head"><h2 className="ws-col-title" id="h-build">Build</h2></div>
           <div className="ws-col-body" style={{ display: "flex", flexDirection: "column", gap: 24 }}>
-            <Readiness title={activeScopeTotal > 0 && locked.length === activeScopeTotal ? "Ready to build" : "Build readiness"}
-              approved={locked.length} total={activeScopeTotal} segments={segments} summary={readinessSummary} noun="locked">
+            <Readiness title={approvedScope.length > 0 && needsEvidence.length === 0 ? `${approvedScope.length} approved — ready to build` : "Build readiness"}
+              approved={approvedScope.length} total={activeScopeTotal} segments={segments} summary={readinessSummary} noun="approved">
               {isEngineer && (
                 <div className="stack" data-testid="scope-build" style={{ gap: 6, marginTop: 4 }}>
                   <button type="button" className="btn btn-primary btn-sm" style={{ alignSelf: "flex-start" }}
-                    disabled={!selectedBuildItems.length || buildRunning} aria-busy={buildRunning} aria-describedby="build-hint"
+                    disabled={!approvedScope.length || needsEvidence.length > 0 || buildRunning} aria-busy={buildRunning} aria-describedby="build-hint"
                     onClick={() => void startAutomationBuild()}>
                     <BusyLabel busy={buildRunning} idle="Build and test" working="Building…" />
                   </button>
-                  {!buildRunning && <span className="btn-hint" id="build-hint">{selectedBuildItems.length ? `Builds from ${selectedBuildItems.length} selected locked requirement${selectedBuildItems.length === 1 ? "" : "s"}.` : "Tick “Select for build” on locked requirements to include them."}</span>}
+                  {!buildRunning && <span className="btn-hint" id="build-hint">{approvedScope.length ? `${approvedScope.length} approved requirement${approvedScope.length === 1 ? "" : "s"} will be compiled.` : "Approve a requirement to build."}</span>}
+                  {compiled?.missing.length ? <p role="alert" className="notice notice-warning">{compiled.missing.join(" ")}</p> : null}
                   {buildError && <p role="alert" className="inline-error">{buildError}</p>}
                   {automationBuild && (
                     <p role="status" className="t-small" style={{ display: "flex", alignItems: "center", gap: 8 }}>
@@ -1075,7 +1077,7 @@ export default function LiveWorkspace({ params }: { params: Promise<{ projectId:
                     </p>
                   )}
                   {automationBuild?.status === "failed" && automationBuild.error_message && <p className="inline-error">{automationBuild.error_message}</p>}
-                  {automationBuild?.status === "outdated" && <p className="btn-hint">Locked requirements changed after this build. Build again to include the latest wording.</p>}
+                  {automationBuild?.status === "outdated" && <p className="btn-hint">Approved requirements changed after this build. Build again to include the latest wording.</p>}
                 </div>
               )}
             </Readiness>
@@ -1085,7 +1087,25 @@ export default function LiveWorkspace({ params }: { params: Promise<{ projectId:
             <div className="ws-section" style={{ gap: 16 }}>
               <span style={{ fontSize: 13, fontWeight: 600 }}>Automation preview</span>
               <FlowPreview trigger={flow.trigger} conditions={flow.conditions} actions={flow.actions} />
-              <p className="btn-hint">{flowEmpty ? "The preview fills in as requirements describe a trigger, conditions and actions." : "Dashed steps join the build once their requirement is locked."}</p>
+              <p className="btn-hint">{flowEmpty ? "The preview fills in as requirements describe a trigger, conditions and actions." : "Solid steps are compiled from approved requirements. Dashed steps join the build once approved."}</p>
+              {compiled?.unmapped.length ? (
+                <div className="stack" style={{ gap: 6 }} data-testid="unmapped-approved">
+                  <span className="btn-hint">{compiled.unmapped.length} approved requirement{compiled.unmapped.length === 1 ? " is" : "s are"} not part of the automation:</span>
+                  <ul className="stack" style={{ gap: 4, margin: 0, paddingLeft: 18 }}>
+                    {compiled.unmapped.map((entry, i) => (
+                      <li key={entry.source_scope_item_ids[0] ?? i} className="t-small">
+                        <strong>{entry.title ?? "Untitled requirement"}</strong> — {entry.reason}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              ) : null}
+              {compiled?.specification && (
+                <details open={specOpen} onToggle={event => setSpecOpen((event.currentTarget as HTMLDetailsElement).open)}>
+                  <summary className="btn-hint">Compiled specification</summary>
+                  <pre className="mono t-small" style={{ overflowX: "auto", maxHeight: 320 }}>{JSON.stringify(compiled.specification, null, 2)}</pre>
+                </details>
+              )}
             </div>
 
             <div className="ws-divider" />
