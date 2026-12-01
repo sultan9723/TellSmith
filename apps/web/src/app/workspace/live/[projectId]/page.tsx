@@ -4,7 +4,7 @@ import { use, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { LiveKitRoom, RoomAudioRenderer, VideoTrack, useTracks, useParticipants, useLocalParticipant, useConnectionState } from "@livekit/components-react";
 import { Track } from "livekit-client";
-import { ApiError, AnalysisRun, Artifact, AutomationAppPreview, AutomationBuild, AutomationPreviewChangeRequest, AutomationPreviewRun, AutomationSpec, DevelopmentTask, LiveJoin, LiveSession, ScopeItem, TranscriptLine, TextAnalysis, apiBaseUrl, request, analysisRun, analysisRuns, artifactDetail, artifacts, analyzeText, approveArtifact, automationExport, executeAutomation, cancelAnalysisRun, confirmTaskCriteria, createArtifact, createDevelopmentTask, createLiveSession, developmentTasks, joinLiveSession, leaveLiveSession, retryAnalysisRun, taskDetail, taskHandoff, bindEngineer, scopeItems, transcriptLines, lockScopeItem, rejectScopeItem, reproposeScopeItem, extractScope, updateScopeItem, createAutomationBuild, automationBuild as getAutomationBuild, automationPreviewRuns, createAutomationPreview, automationAppPreviews, previewChangeRequests, createPreviewChangeRequest, applyPreviewChange } from "@/lib/api";
+import { ApiError, AnalysisRun, Artifact, AutomationAppPreview, AutomationBuild, AutomationPreviewChangeRequest, AutomationPreviewRun, AutomationSpec, DevelopmentTask, LiveJoin, LiveSession, ScopeItem, TranscriptLine, TextAnalysis, apiBaseUrl, request, analysisRun, analysisRuns, artifactDetail, artifacts, analyzeText, approveArtifact, automationExport, executeAutomation, cancelAnalysisRun, confirmTaskCriteria, createArtifact, createDevelopmentTask, createLiveSession, developmentTasks, joinLiveSession, leaveLiveSession, retryAnalysisRun, taskDetail, taskHandoff, bindEngineer, scopeItems, transcriptLines, lockScopeItem, rejectScopeItem, reproposeScopeItem, extractScope, updateScopeItem, createScopeItem, createAutomationBuild, automationBuild as getAutomationBuild, automationPreviewRuns, createAutomationPreview, automationAppPreviews, previewChangeRequests, createPreviewChangeRequest, applyPreviewChange } from "@/lib/api";
 import { mergeAnalysisRuns, upsertAnalysisRun } from "@/lib/analysis-history";
 import { normalizePreviewFields } from "@/lib/preview-versions";
 import { scopeExtractionState, type ScopeExtractionResult } from "@/lib/scope-extraction";
@@ -144,6 +144,12 @@ export default function LiveWorkspace({ params }: { params: Promise<{ projectId:
   const [editingScopeBody, setEditingScopeBody] = useState("");
   const [editingScopeKind, setEditingScopeKind] = useState<ScopeItem["kind"]>("proposal");
   const [editingScopeConfiguration, setEditingScopeConfiguration] = useState("{}");
+  const [solutionFormOpen, setSolutionFormOpen] = useState(false);
+  const [solutionTitle, setSolutionTitle] = useState("Lead intake routing");
+  const [solutionBody, setSolutionBody] = useState("Validate inbound leads, route supported regions, and record the mock CRM receipt.");
+  const [solutionConfiguration, setSolutionConfiguration] = useState("{\n  \"automation_pattern\": \"lead_validation_routing\",\n  \"name\": \"Lead intake routing\",\n  \"trigger\": {\"type\": \"web_form\"},\n  \"required_fields\": [\"name\", \"email\", \"region\"],\n  \"routing_rules\": [\n    {\"condition\": \"region == \\\"North America\\\"\", \"action\": \"route to north-america\"},\n    {\"condition\": \"region == \\\"Europe\\\"\", \"action\": \"route to eu\"},\n    {\"condition\": \"region not in [\\\"North America\\\", \\\"Europe\\\"]\", \"action\": \"reject unsupported region\"}\n  ],\n  \"systems\": [{\"name\": \"mock-crm\", \"kind\": \"crm\", \"url\": \"http://mock-crm:8080/v1/updates\"}],\n  \"actions\": [{\"type\": \"http_post\", \"method\": \"POST\", \"system\": \"mock-crm\"}],\n  \"field_mappings\": [{\"source\": \"name\", \"target\": \"name\"}, {\"source\": \"email\", \"target\": \"email\"}, {\"source\": \"region\", \"target\": \"region\"}],\n  \"failure_behavior\": \"Record CRM failures and stop without blind retries.\"\n}");
+  const [solutionEvidenceIds, setSolutionEvidenceIds] = useState("");
+  const [solutionError, setSolutionError] = useState("");
   const [selectedBuildItems, setSelectedBuildItems] = useState<string[]>([]);
   const [automationBuild, setAutomationBuild] = useState<AutomationBuild | null>(null);
   const [previewRuns, setPreviewRuns] = useState<AutomationPreviewRun[]>([]);
@@ -466,6 +472,17 @@ export default function LiveWorkspace({ params }: { params: Promise<{ projectId:
       setEditingScopeId(null);
     } catch (e) { setScopeError(friendlyError(e, "Couldn’t save your changes.")); }
   }
+  async function addProposedSolution() {
+    if (!selected || !isEngineer) return;
+    setSolutionError("");
+    try {
+      const configuration = JSON.parse(solutionConfiguration) as Record<string, unknown>;
+      const evidence_line_ids = solutionEvidenceIds.split(",").map(value => value.trim()).filter(Boolean);
+      const created = await createScopeItem(selected.id, { kind: "proposal", title: solutionTitle.trim(), body: solutionBody.trim(), evidence_line_ids, configuration });
+      setScope(old => [...old, created]);
+      setSolutionFormOpen(false);
+    } catch (e) { setSolutionError(e instanceof SyntaxError ? "The configuration must be valid JSON." : friendlyError(e, "Couldn’t save the proposed solution.")); }
+  }
   async function startAutomationBuild() {
     if (!selected || !selectedBuildItems.length) return;
     setBuildError("");
@@ -756,12 +773,22 @@ export default function LiveWorkspace({ params }: { params: Promise<{ projectId:
               {selected && transcript.length > 0 && (
                 <button type="button" className="btn btn-ghost btn-sm" style={{ marginLeft: "auto" }} disabled={scopeLoading} onClick={() => void runScopeExtraction()}>{scopeLoading ? "Drafting requirements…" : "Draft from transcript"}</button>
               )}
+              {selected && isEngineer && <button type="button" className="btn btn-ghost btn-sm" onClick={() => { setSolutionError(""); setSolutionFormOpen(value => !value); }}>Add proposed solution</button>}
             </div>
             <ReqTabs tabs={tabs} value={tab} onChange={setTab} label="Requirement status" panelId="req-panel" />
           </div>
           <div className="ws-col-body" id="req-panel" role="tabpanel" aria-labelledby={`tab-req-panel-${tab}`}>
             <div className="ws-reqs-list">
               {scopeError && <p role="alert" className="notice notice-error">{scopeError}</p>}
+              {solutionFormOpen && selected && isEngineer && <form className="card stack" onSubmit={event => { event.preventDefault(); void addProposedSolution(); }}>
+                <div><strong>Add proposed solution</strong><p className="btn-hint">Keep it proposed while you review the configuration. Locking is a separate engineer action.</p></div>
+                <label className="field"><span className="field-label">Title</span><input className="input" value={solutionTitle} onChange={event => setSolutionTitle(event.target.value)} required /></label>
+                <label className="field"><span className="field-label">Details</span><textarea className="textarea" value={solutionBody} onChange={event => setSolutionBody(event.target.value)} required /></label>
+                <label className="field"><span className="field-label">Configuration JSON</span><textarea className="textarea mono" rows={12} value={solutionConfiguration} onChange={event => setSolutionConfiguration(event.target.value)} required /></label>
+                <label className="field"><span className="field-label">Evidence line IDs (comma-separated)</span><input className="input" value={solutionEvidenceIds} onChange={event => setSolutionEvidenceIds(event.target.value)} placeholder="demo-007,demo-009,demo-011,demo-013,demo-016" /></label>
+                {solutionError && <p role="alert" className="notice notice-error">{solutionError}</p>}
+                <div className="card-actions"><button type="submit" className="btn btn-primary btn-sm">Save proposed solution</button><button type="button" className="btn btn-ghost btn-sm" onClick={() => setSolutionFormOpen(false)}>Cancel</button></div>
+              </form>}
               {scopeLoading && <p role="status" aria-live="polite">Drafting requirements from the transcript…</p>}
               {scopeProgress?.failed && <div role="alert" className="notice notice-error"><span>{scopeProgress.message}</span><button type="button" className="btn btn-secondary btn-sm" disabled={scopeLoading} onClick={() => void runScopeExtraction(true)}>Retry</button></div>}
               {selected && !isEngineer && tab !== "approved" && (
