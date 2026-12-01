@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session
 
 from app.config import get_settings
 from app.db import SessionLocal
-from app.models import AutomationAppPreview, AutomationBuild, LiveSession, Membership, ScopeExtractionState, ScopeItem, TextAnalysisRun, TranscriptLine
+from app.models import BUILDABLE_SCOPE_STATUSES, AutomationAppPreview, AutomationBuild, LiveSession, Membership, ScopeExtractionState, ScopeItem, TextAnalysisRun, TranscriptLine
 from app.text_analysis import TextAnalysisInput, analyze_text
 
 MAX_ATTEMPTS = 3
@@ -38,7 +38,7 @@ def build_scope_is_current(db: Session, build: AutomationBuild) -> bool:
     ).execution_options(populate_existing=True)).all()
     snapshot = build.scope_snapshot["items"]
     return len(items) == len(snapshot) and all(
-        item.status == "locked" and item.live_session_id == session.id
+        item.status in BUILDABLE_SCOPE_STATUSES and item.live_session_id == session.id
         and any(str(item.id) == saved["id"] and all(
             getattr(item, field) == saved[field]
             for field in ("kind", "title", "body", "configuration", "evidence")
@@ -229,7 +229,7 @@ async def process_automation_build(build_id: uuid.UUID, owner: str | None = None
         session = db.get(LiveSession, build.live_session_id)
         item_ids = [uuid.UUID(str(value)) for value in build.selected_scope_item_ids]
         items = db.scalars(select(ScopeItem).where(ScopeItem.id.in_(item_ids))).all()
-        if not session or len(items) != len(item_ids) or any(item.status != "locked" or item.live_session_id != session.id for item in items):
+        if not session or len(items) != len(item_ids) or any(item.status not in BUILDABLE_SCOPE_STATUSES or item.live_session_id != session.id for item in items):
             raise RuntimeError("Selected scope is no longer locked and authorized.")
         current_items = sorted(items, key=lambda item: str(item.id))
         current_snapshot = {"session_id": str(session.id), "project_id": str(session.project_id), "items": [

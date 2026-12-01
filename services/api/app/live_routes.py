@@ -664,6 +664,37 @@ def lock_scope_item(item_id: uuid.UUID, context: CsrfProtectedSession, db: Db):
     return item
 
 
+@router.post("/scope-items/{item_id}/approve", response_model=ScopeItemOutput)
+def approve_scope_item(item_id: uuid.UUID, context: CsrfProtectedSession, db: Db):
+    """Record that the client agreed to a locked item's wording.
+
+    Approval follows locking, never replaces it: the engineer locks the words, then
+    attests that the client accepted them. Approving is deliberately idempotent so a
+    double click in a live call cannot produce a second attestation.
+    """
+    item = db.get(ScopeItem, item_id)
+    if item is None:
+        raise HTTPException(status_code=404, detail="Scope item not found")
+    session = session_or_404(db, item.live_session_id)
+    _bound_engineer(session, context)
+    if item.status == "approved":
+        return item
+    if item.status == "needs_evidence":
+        raise HTTPException(status_code=409, detail="Resolve the cited evidence before approving this item")
+    if item.status == "rejected":
+        raise HTTPException(status_code=409, detail="Rejected items must be explicitly re-proposed")
+    if item.status != "locked":
+        raise HTTPException(status_code=409, detail="Lock this item before approving it")
+    item.status = "approved"
+    item.approved_by_user_id = context.user.id
+    item.approved_at = datetime.now(timezone.utc)
+    item.updated_at = item.approved_at
+    event(db, session, context.user.id, "scope.item.approved", {"item_id": str(item.id)})
+    db.commit()
+    db.refresh(item)
+    return item
+
+
 @router.post("/scope-items/{item_id}/reject", response_model=ScopeItemOutput)
 def reject_scope_item(item_id: uuid.UUID, context: CsrfProtectedSession, db: Db):
     item = db.get(ScopeItem, item_id)

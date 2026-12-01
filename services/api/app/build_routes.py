@@ -15,7 +15,7 @@ from app.automation import locked_scope_spec, n8n_workflow, resolve_action_endpo
 from app.analysis_worker import build_case_passed, build_scope_is_current, materialize_app_preview
 from app.generated_preview import apply_supported_preview_change
 from app.live_routes import event, session_or_404
-from app.models import AutomationAppPreview, AutomationBuild, AutomationPreviewChangeRequest, LiveSession, LiveSessionEvent, ScopeItem
+from app.models import BUILDABLE_SCOPE_STATUSES, AutomationAppPreview, AutomationBuild, AutomationPreviewChangeRequest, LiveSession, LiveSessionEvent, ScopeItem
 from app.n8n_client import N8nClient, N8nUnavailable, workflow_content_hash
 from app.schemas import AutomationAppPreviewOutput, AutomationBuildInput, AutomationBuildOutput, AutomationBuildRetryInput, AutomationPreviewChangeRequestInput, AutomationPreviewChangeRequestOutput, AutomationPreviewInput, AutomationPreviewOutput
 from app.models import AutomationPreviewRun
@@ -262,8 +262,8 @@ def create_build(session_id: uuid.UUID, data: AutomationBuildInput, context: Csr
     items = db.scalars(select(ScopeItem).where(ScopeItem.live_session_id == session.id, ScopeItem.id.in_(requested)).with_for_update()).all()
     if len(items) != len(requested):
         raise HTTPException(409, "Every selected scope item must belong to this session")
-    if any(item.status != "locked" for item in items):
-        raise HTTPException(409, "Only locked scope items can authorize a build")
+    if any(item.status not in BUILDABLE_SCOPE_STATUSES for item in items):
+        raise HTTPException(409, "Only locked or approved scope items can authorize a build")
     ordered = sorted(items, key=lambda item: str(item.id))
     snapshot_items = [{"id": str(item.id), "kind": item.kind, "title": item.title, "body": item.body,
                        "status": item.status, "configuration": item.configuration, "evidence": item.evidence,
@@ -309,7 +309,7 @@ def get_build(build_id: uuid.UUID, context: CurrentSession, db: Db):
     if build.status == "succeeded":
         ids = [uuid.UUID(str(value)) for value in build.selected_scope_item_ids]
         current_items = db.scalars(select(ScopeItem).where(ScopeItem.id.in_(ids))).all()
-        if len(current_items) != len(ids) or any(item.status != "locked" for item in current_items):
+        if len(current_items) != len(ids) or any(item.status not in BUILDABLE_SCOPE_STATUSES for item in current_items):
             build.status = "outdated"
             build.updated_at = datetime.now(timezone.utc)
             db.commit()

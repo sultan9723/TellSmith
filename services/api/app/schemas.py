@@ -163,7 +163,7 @@ class TranscriptLineOutput(BaseModel):
 
 
 ScopeItemKind = Literal["problem", "proposal", "question"]
-ScopeItemStatus = Literal["proposed", "locked", "rejected", "needs_evidence"]
+ScopeItemStatus = Literal["proposed", "locked", "rejected", "needs_evidence", "approved"]
 
 
 class ScopeEvidenceOutput(BaseModel):
@@ -220,6 +220,8 @@ class ScopeItemOutput(BaseModel):
     created_by_user_id: uuid.UUID | None
     locked_by_user_id: uuid.UUID | None
     locked_at: datetime | None
+    approved_by_user_id: uuid.UUID | None
+    approved_at: datetime | None
     created_at: datetime
     updated_at: datetime
 

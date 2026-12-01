@@ -126,10 +126,16 @@ class TranscriptLine(Base):
     session: Mapped[LiveSession] = relationship(back_populates="transcript_lines")
 
 
+# Statuses that may authorize a build. Approval follows locking, so an approved item
+# is still build-authorized; without this an approval would silently drop the item
+# out of every build precondition.
+BUILDABLE_SCOPE_STATUSES = frozenset({"locked", "approved"})
+
+
 class ScopeItem(Base):
     __tablename__ = "scope_items"
     __table_args__ = (
-        CheckConstraint("status IN ('proposed', 'locked', 'rejected', 'needs_evidence')", name="ck_scope_item_status"),
+        CheckConstraint("status IN ('proposed', 'locked', 'rejected', 'needs_evidence', 'approved')", name="ck_scope_item_status"),
         CheckConstraint("kind IN ('problem', 'proposal', 'question')", name="ck_scope_item_kind"),
         UniqueConstraint("live_session_id", "dedupe_key", name="uq_scope_item_dedupe"),
     )
@@ -149,6 +155,8 @@ class ScopeItem(Base):
     created_by_user_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"))
     locked_by_user_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"))
     locked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    approved_by_user_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"))
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     session: Mapped[LiveSession] = relationship(back_populates="scope_items")
