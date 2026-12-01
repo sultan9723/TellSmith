@@ -1,4 +1,4 @@
-from app.automation import evidence_coverage_gaps, execute_mock, locked_scope_spec, n8n_workflow, parse_routing_rule, resolve_action_endpoint, synthetic_validation_cases, validate_spec
+from app.automation import compile_approved_scope, evidence_coverage_gaps, execute_mock, locked_scope_spec, n8n_workflow, parse_routing_rule, resolve_action_endpoint, synthetic_validation_cases, validate_spec
 
 
 def test_synthetic_validation_cases_derive_from_three_and_four_field_specs():
@@ -23,7 +23,7 @@ def saved_lead_ingestion_spec():
             {"source": "email", "target": "email"},
             {"source": "region", "target": "region"},
         ],
-        "routing_rules": [{"condition": 'region == "NA"', "action": "route to north-america"}],
+        "routing_rules": [{"condition": 'region == "NA"', "action": "route to north-america"}, {"condition": 'region not in ["NA"]', "action": "reject unsupported region"}],
         "actions": [{"type": "http_post", "method": "POST", "system": "mock-crm"}],
         "failure_behavior": "Reject unsupported regions and record downstream failures.",
         "missing_details": [],
@@ -119,3 +119,87 @@ def test_missing_locked_configuration_describes_proposed_item_recovery():
     assert missing == [
         "Create a new proposed solution item, add the supported lead-validation configuration while it is proposed, then lock that item. Locked scope items are immutable."
     ]
+
+
+def test_compile_approved_scope_keeps_typed_provenance():
+    spec, missing = compile_approved_scope([{"id": "scope-1", "configuration": {
+        "trigger": {"type": "webhook"}, "required_fields": ["email"],
+        "routing_rules": [{"condition": 'region == "NA"', "action": "route to north-america"}],
+        "actions": [{"type": "http_post", "method": "POST", "system": "mock-crm"}],
+        "systems": [{"name": "mock-crm", "url": "http://mock-crm:8080/v1/updates"}],
+        "failure_behavior": "stop"}, "evidence": [{"line_id": "line-7", "excerpt": "NA north-america reject unsupported region"}]}])
+    assert not missing
+    assert spec["trigger"][0]["source_scope_item_ids"] == ["scope-1"]
+    assert spec["conditions"][0]["evidence_line_ids"] == ["line-7"]
+    assert spec["fields"][0]["name"] == "email"
+
+
+def test_compile_approved_scope_surfaces_unmapped_item():
+    spec, missing = compile_approved_scope([{"id": "scope-unmapped", "configuration": {}, "evidence": []}])
+    assert spec is None
+    assert "scope-unmapped" in missing[0]
+
+
+def _mapped_item(item_id="scope-mapped"):
+    return {"id": item_id, "configuration": {
+        "automation_pattern": "lead_validation_routing",
+        "trigger": {"type": "webhook"}, "required_fields": ["name", "email", "region"],
+        "field_mappings": [{"source": "region", "target": "region"}],
+        "routing_rules": [{"condition": 'region == "NA"', "action": "route to north-america"}],
+        "actions": [{"type": "http_post", "method": "POST", "system": "mock-crm"}],
+        "systems": [{"name": "mock-crm", "kind": "crm", "url": "http://mock-crm:8080/v1/updates"}],
+        "failure_behavior": "Reject unsupported regions and stop."},
+        "evidence": [{"line_id": "line-7", "excerpt": "Route NA leads to north-america and reject unsupported regions."}]}
+
+
+def test_unmapped_approved_item_is_surfaced_without_blocking_the_build():
+    """An approved requirement the compiler cannot map must never be dropped,
+    and must not stop the requirements that did compile from building."""
+    spec, missing = compile_approved_scope([
+        _mapped_item(),
+        {"id": "scope-plain", "title": "Respond the same morning", "configuration": {}, "evidence": [{"line_id": "line-9", "excerpt": "We lose it."}]},
+    ])
+    assert not missing, missing
+    assert spec is not None
+    assert [entry["source_scope_item_ids"] for entry in spec["unmapped"]] == [["scope-plain"]]
+    assert spec["unmapped"][0]["evidence_line_ids"] == ["line-9"]
+    assert "no automation configuration" in spec["unmapped"][0]["reason"]
+    # The mapped requirement still produced a buildable spec.
+    assert spec["trigger"] and spec["actions"] and spec["routing_rules"]
+
+
+def test_compile_unions_evidence_from_every_approved_item():
+    """Coverage is judged against the whole approved set, not just the first item."""
+    spec, _ = compile_approved_scope([
+        {"id": "scope-a", "configuration": {"trigger": {"type": "webhook"}}, "evidence": [{"line_id": "line-1", "excerpt": "first"}]},
+        {"id": "scope-b", "configuration": {"trigger": {"type": "webhook"}}, "evidence": [{"line_id": "line-2", "excerpt": "second"}]},
+    ])
+    assert [entry["line_id"] for entry in spec["evidence"]] == ["line-1", "line-2"]
+
+
+def test_compile_records_multi_line_spans_as_evidence_line_ids():
+    spec, _ = compile_approved_scope([{"id": "scope-span", "configuration": {"trigger": {"type": "webhook"}},
+                                       "evidence": [{"line_id": "line-1", "line_ids": ["line-1", "line-2"], "excerpt": "across two lines"}]}])
+    assert spec["trigger"][0]["evidence_line_ids"] == ["line-1", "line-2"]
+
+
+def test_compile_refuses_contradictory_approved_configuration():
+    spec, missing = compile_approved_scope([
+        {"id": "scope-a", "configuration": {"trigger": {"type": "webhook"}, "failure_behavior": "stop"}, "evidence": []},
+        {"id": "scope-b", "configuration": {"trigger": {"type": "webhook"}, "failure_behavior": "retry forever"}, "evidence": []},
+    ])
+    assert spec is None
+    assert "disagree on 'failure_behavior'" in missing[0]
+
+
+def test_generated_workflow_comes_from_the_compiled_spec():
+    """No hand-written configuration: the workflow is derived from the compile."""
+    spec, missing = compile_approved_scope([_mapped_item()])
+    assert not missing, missing
+    workflow = n8n_workflow(spec, None, {"tellsmith_build_id": "build-1"})
+    names = [node["name"] for node in workflow["nodes"]]
+    assert "Inbound lead" in names and "Update mock CRM" in names
+    assert workflow["meta"]["credentials_required"] is False
+    code = next(node["parameters"]["jsCode"] for node in workflow["nodes"] if node["name"] == "Validate required fields")
+    for field in ("name", "email", "region"):
+        assert field in code

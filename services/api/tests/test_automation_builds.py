@@ -32,16 +32,36 @@ def config():
             "evidence": [{"excerpt": "Route NA leads to north-america and reject unsupported regions.", "source_id": "scope-1"}], "missing_details": []}
 
 
+EVIDENCE_TEXT = "Route NA leads to north-america and reject unsupported regions."
+
+
+def evidence_line(client, headers, session, line_id="build-evidence-1"):
+    """Attach real transcript evidence.
+
+    The compiled spec takes its evidence from the scope item's server-resolved
+    spans, not from configuration["evidence"], so a buildable item needs a
+    transcript line it can actually cite.
+    """
+    from datetime import datetime, timezone
+    client.post(f"/api/v1/live-sessions/{session['id']}/transcript-lines", headers=headers, json={
+        "line_id": line_id, "speaker_external_participant_id": "client-1",
+        "occurred_at": datetime.now(timezone.utc).isoformat(), "text": EVIDENCE_TEXT,
+    }).raise_for_status()
+    return [line_id]
+
+
 def test_bound_engineer_build_requires_locked_selection_and_deduplicates(monkeypatch):
     monkeypatch.setattr("app.live_routes.get_settings", lambda: Settings(livekit_url="http://livekit", livekit_api_key="test-livekit-key", livekit_api_secret="test-only-livekit-secret-1234567890"))
     with TestClient(app) as client:
         headers, session = account(client, "build")
-        item = client.post(f"/api/v1/live-sessions/{session['id']}/scope-items", headers=headers, json={"title": "Lead routing", "body": "Route NA leads.", "configuration": config()}).json()
+        lines = evidence_line(client, headers, session)
+        item = client.post(f"/api/v1/live-sessions/{session['id']}/scope-items", headers=headers, json={"title": "Lead routing", "body": "Route NA leads.", "evidence_line_ids": lines, "configuration": config()}).json()
         blocked = client.post(f"/api/v1/live-sessions/{session['id']}/automation-builds", headers=headers, json={"scope_item_ids": [item["id"]]})
         assert blocked.status_code == 403
         participant = client.post(f"/api/v1/live-sessions/{session['id']}/join", headers={**headers, "X-LiveKit-Device-ID": "build-device"}).json()["participant_id"]
         assert client.post(f"/api/v1/live-sessions/{session['id']}/engineer-binding", headers=headers, json={"participant_id": participant}).status_code == 200
         assert client.post(f"/api/v1/scope-items/{item['id']}/lock", headers=headers).status_code == 200
+        assert client.post(f"/api/v1/scope-items/{item['id']}/approve", headers=headers).status_code == 200
         first = client.post(f"/api/v1/live-sessions/{session['id']}/automation-builds", headers=headers, json={"scope_item_ids": [item["id"]]})
         assert first.status_code == 202, first.text
         second = client.post(f"/api/v1/live-sessions/{session['id']}/automation-builds", headers=headers, json={"scope_item_ids": [item["id"]]})
@@ -72,9 +92,11 @@ def test_withdrawal_during_execution_stops_next_dispatch(monkeypatch):
         headers, session = account(client, "withdraw-build")
         client.post(f"/api/v1/live-sessions/{session['id']}/engineer-binding", headers=headers,
                     json={"external_participant_id": "synthetic-engineer"}).raise_for_status()
+        lines = evidence_line(client, headers, session, "withdraw-evidence-1")
         item = client.post(f"/api/v1/live-sessions/{session['id']}/scope-items", headers=headers,
-                           json={"title": "Lead routing", "body": "Route NA leads.", "configuration": config()}).json()
+                           json={"title": "Lead routing", "body": "Route NA leads.", "evidence_line_ids": lines, "configuration": config()}).json()
         client.post(f"/api/v1/scope-items/{item['id']}/lock", headers=headers).raise_for_status()
+        client.post(f"/api/v1/scope-items/{item['id']}/approve", headers=headers).raise_for_status()
         run = client.post(f"/api/v1/live-sessions/{session['id']}/automation-builds", headers=headers,
                           json={"scope_item_ids": [item['id']]}).json()
 

@@ -11,7 +11,7 @@ from fastapi import APIRouter, HTTPException, Response
 from sqlalchemy import func, select
 
 from app.auth import CsrfProtectedSession, CurrentSession, Db, require_membership
-from app.automation import locked_scope_spec, n8n_workflow, resolve_action_endpoint
+from app.automation import compile_approved_scope, n8n_workflow, resolve_action_endpoint
 from app.analysis_worker import build_case_passed, build_scope_is_current, materialize_app_preview
 from app.generated_preview import apply_supported_preview_change
 from app.live_routes import event, session_or_404
@@ -251,6 +251,35 @@ def _bound(session, user):
         raise HTTPException(403, "Only the bound session engineer can build locked scope")
 
 
+def _snapshot_item(item: ScopeItem) -> dict:
+    return {"id": str(item.id), "kind": item.kind, "title": item.title, "body": item.body,
+            "status": item.status, "configuration": item.configuration, "evidence": item.evidence,
+            "locked_by_user_id": str(item.locked_by_user_id) if item.locked_by_user_id else None,
+            "locked_at": item.locked_at.isoformat() if item.locked_at else None}
+
+
+@router.get("/live-sessions/{session_id}/compiled-spec")
+def compiled_spec(session_id: uuid.UUID, context: CurrentSession, db: Db):
+    """Compile the session's approved scope without queueing a build.
+
+    Read-only, so the engineer can see what will be built, what is still
+    blocking, and which approved requirements did not compile, before
+    committing to a build.
+    """
+    session = session_or_404(db, session_id)
+    require_membership(db, context.user, session.organization_id)
+    approved = db.scalars(select(ScopeItem).where(
+        ScopeItem.live_session_id == session.id, ScopeItem.status == "approved").order_by(ScopeItem.created_at)).all()
+    needs_evidence = db.scalar(select(func.count()).select_from(ScopeItem).where(
+        ScopeItem.live_session_id == session.id, ScopeItem.status == "needs_evidence"))
+    spec, missing = compile_approved_scope([_snapshot_item(item) for item in sorted(approved, key=lambda row: str(row.id))])
+    return {"approved_count": len(approved), "needs_evidence_count": needs_evidence,
+            "scope_item_ids": [str(item.id) for item in approved],
+            "specification": spec, "missing": missing,
+            "unmapped": (spec or {}).get("unmapped", []),
+            "ready": bool(spec) and not missing and not needs_evidence}
+
+
 @router.post("/live-sessions/{session_id}/automation-builds", response_model=AutomationBuildOutput, status_code=202)
 def create_build(session_id: uuid.UUID, data: AutomationBuildInput, context: CsrfProtectedSession, db: Db):
     session = db.scalar(select(LiveSession).where(LiveSession.id == session_id).with_for_update())
@@ -262,13 +291,12 @@ def create_build(session_id: uuid.UUID, data: AutomationBuildInput, context: Csr
     items = db.scalars(select(ScopeItem).where(ScopeItem.live_session_id == session.id, ScopeItem.id.in_(requested)).with_for_update()).all()
     if len(items) != len(requested):
         raise HTTPException(409, "Every selected scope item must belong to this session")
+    if any(item.status == "needs_evidence" for item in items):
+        raise HTTPException(409, "Resolve needs-evidence items before building")
     if any(item.status not in BUILDABLE_SCOPE_STATUSES for item in items):
-        raise HTTPException(409, "Only locked or approved scope items can authorize a build")
+        raise HTTPException(409, "Approve the selected requirements before building")
     ordered = sorted(items, key=lambda item: str(item.id))
-    snapshot_items = [{"id": str(item.id), "kind": item.kind, "title": item.title, "body": item.body,
-                       "status": item.status, "configuration": item.configuration, "evidence": item.evidence,
-                       "locked_by_user_id": str(item.locked_by_user_id) if item.locked_by_user_id else None,
-                       "locked_at": item.locked_at.isoformat() if item.locked_at else None} for item in ordered]
+    snapshot_items = [_snapshot_item(item) for item in ordered]
     scope_snapshot = {"session_id": str(session.id), "project_id": str(session.project_id), "items": snapshot_items}
     scope_hash = _hash(scope_snapshot)
     request_key = data.idempotency_key or scope_hash
@@ -283,9 +311,9 @@ def create_build(session_id: uuid.UUID, data: AutomationBuildInput, context: Csr
         return existing
     if active:
         raise HTTPException(409, "Another build is already active for this session")
-    spec, missing = locked_scope_spec(snapshot_items)
+    spec, missing = compile_approved_scope(snapshot_items)
     if missing:
-        raise HTTPException(409, "Resolve locked build configuration: " + " ".join(missing))
+        raise HTTPException(409, "Resolve the compiled build specification: " + " ".join(missing))
     build_id = uuid.uuid4()
     workflow = n8n_workflow(spec, None, {"tellsmith_build_id": str(build_id), "tellsmith_scope_hash": scope_hash})
     build = AutomationBuild(id=build_id, organization_id=session.organization_id, project_id=session.project_id,

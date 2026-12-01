@@ -4,6 +4,7 @@ import asyncio
 import copy
 import hashlib
 import json
+import logging
 import re
 from typing import Any, Literal
 
@@ -15,6 +16,7 @@ from app.config import Settings
 
 PROMPT_VERSION = "text-analysis-v4"
 SCHEMA_VERSION = "text-analysis-v3"
+logger = logging.getLogger(__name__)
 
 # Clarification questions are the exception, not the default output. Capping them
 # server-side bounds the damage when the model ignores the prompt.
@@ -276,6 +278,7 @@ def _validate_semantic_support(result: TextAnalysisOutput) -> None:
             overlap = claim_tokens & evidence_tokens
             minimum = 1 if len(claim_tokens) <= 2 else 2
             if len(overlap) < minimum:
+                logger.warning("analysis_validation stage=semantic field=%s[%d] overlap=%d minimum=%d", collection_name, index, len(overlap), minimum)
                 raise HTTPException(status_code=502, detail=f"Groq evidence semantic validation failed ({collection_name}[{index}])")
 
 
@@ -373,11 +376,14 @@ async def _request_completion(settings: Settings, source_text: str, source_id: s
         for attempt in range(2):
             try:
                 response = await client.post("/v1/chat/completions", headers=headers, json=payload)
+                logger.info("analysis_provider status=%d prompt=%s schema=%s", response.status_code, PROMPT_VERSION, SCHEMA_VERSION)
             except httpx.TimeoutException as exc:
+                logger.warning("analysis_provider_connection type=%s", type(exc).__name__)
                 if attempt == 0:
                     continue
                 raise HTTPException(status_code=504, detail="Groq text analysis timed out") from exc
             except httpx.HTTPError as exc:
+                logger.warning("analysis_provider_connection type=%s", type(exc).__name__)
                 if attempt == 0:
                     continue
                 raise HTTPException(status_code=503, detail="Groq text analysis is unavailable") from exc
@@ -402,22 +408,29 @@ async def _request_completion(settings: Settings, source_text: str, source_id: s
                     body = response.json()
                     error = body.get("error") if isinstance(body, dict) else None
                     if isinstance(error, dict) and isinstance(error.get("code"), (str, int)):
-                        provider_code = str(error["code"])[:80]
+                        candidate = str(error["code"])
+                        provider_code = candidate if re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", candidate) else "unrecognized_code"
                 except (ValueError, TypeError):
                     pass
                 suffix = f"; provider code {provider_code}" if provider_code else ""
+                logger.warning("analysis_provider_rejected status=%d code=%s", response.status_code, provider_code or "unspecified")
                 raise HTTPException(status_code=502, detail=f"Groq request rejected (HTTP {response.status_code}{suffix})")
             try:
                 body = response.json()
                 return json.loads(body["choices"][0]["message"]["content"])
             except (ValueError, KeyError, IndexError, TypeError) as exc:
+                logger.warning("analysis_validation stage=response_parsing type=%s", type(exc).__name__)
                 raise HTTPException(status_code=502, detail="Groq returned malformed analysis output (response shape)") from exc
     raise HTTPException(status_code=503, detail="Groq text analysis is unavailable")
 
 
 async def analyze_text(settings: Settings, data: TextAnalysisInput) -> TextAnalysisOutput:
     raw = await _request_completion(settings, data.source_text, data.source_id)
-    raw = _resolve_evidence_references(raw, data.source_text, data.source_id)
+    try:
+        raw = _resolve_evidence_references(raw, data.source_text, data.source_id)
+    except HTTPException as exc:
+        logger.warning("analysis_validation stage=reference detail=%s", exc.detail)
+        raise
     try:
         result = TextAnalysisOutput.model_validate(raw)
     except Exception as exc:
@@ -427,8 +440,13 @@ async def analyze_text(settings: Settings, data: TextAnalysisInput) -> TextAnaly
                 location = ".".join(str(part) for part in error.get("loc", ()))
                 if location and location not in fields:
                     fields.append(location)
+                logger.warning("analysis_validation stage=schema field=%s type=%s", location, error.get("type", "unknown"))
         suffix = f"; fields: {', '.join(fields[:8])}" if fields else ""
         raise HTTPException(status_code=502, detail=f"Groq returned an invalid analysis structure{suffix}") from exc
-    _validate_evidence(result, data.source_text, data.source_id)
+    try:
+        _validate_evidence(result, data.source_text, data.source_id)
+    except HTTPException as exc:
+        logger.warning("analysis_validation stage=evidence detail=%s", exc.detail)
+        raise
     _validate_semantic_support(result)
     return _normalize_semantics(result)
