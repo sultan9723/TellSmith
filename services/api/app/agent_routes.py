@@ -15,7 +15,7 @@ from app.auth import CsrfProtectedSession, CurrentSession, Db, _sha256, require_
 from app.config import get_settings
 from app.live_routes import session_or_404, event
 from app.media import call_media
-from app.models import AgentRun, LiveSession, Project, ProjectArtifact, TextAnalysisRun, User
+from app.models import AgentRun, LiveSession, Project, ProjectArtifact, ScopeExtractionState, TextAnalysisRun, User
 from app.text_analysis import PROMPT_VERSION, SCHEMA_VERSION, TextAnalysisInput, analyze_text
 from app.analysis_worker import MAX_ATTEMPTS, process_run, payload_hash
 
@@ -133,12 +133,21 @@ async def retry_analysis_run(run_id: uuid.UUID, context: CsrfProtectedSession, d
             raise HTTPException(409, "Idempotency-Key was already used with a different request")
         return analysis_summary(existing)
     settings = get_settings()
+    scope_state = None
+    if previous.run_kind == "scope":
+        scope_state = db.scalar(select(ScopeExtractionState).where(
+            ScopeExtractionState.session_id == previous.live_session_id).with_for_update())
+        if scope_state is None or scope_state.active_run_id:
+            raise HTTPException(409, "Scope extraction is already active or its session state is unavailable")
     run = TextAnalysisRun(id=uuid.uuid4(), organization_id=previous.organization_id, project_id=previous.project_id,
         live_session_id=previous.live_session_id, requested_by_user_id=context.user.id, idempotency_key=key,
         request_hash=digest, request_payload=previous.request_payload, provider=previous.provider, model=settings.groq_model,
-        prompt_version=previous.prompt_version, schema_version=previous.schema_version, parent_run_id=previous.id,
+        prompt_version=PROMPT_VERSION, schema_version=SCHEMA_VERSION, parent_run_id=previous.id,
+        run_kind=previous.run_kind,
         status="queued", max_attempts=MAX_ATTEMPTS, updated_at=datetime.now(timezone.utc))
     db.add(run)
+    if scope_state is not None:
+        scope_state.active_run_id = run.id
     try:
         db.commit()
     except IntegrityError as exc:

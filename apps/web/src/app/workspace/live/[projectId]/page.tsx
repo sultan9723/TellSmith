@@ -7,6 +7,7 @@ import { Track } from "livekit-client";
 import { ApiError, AnalysisRun, Artifact, AutomationAppPreview, AutomationBuild, AutomationPreviewChangeRequest, AutomationPreviewRun, AutomationSpec, DevelopmentTask, LiveJoin, LiveSession, ScopeItem, TranscriptLine, TextAnalysis, apiBaseUrl, request, analysisRun, analysisRuns, artifactDetail, artifacts, analyzeText, approveArtifact, automationExport, executeAutomation, cancelAnalysisRun, confirmTaskCriteria, createArtifact, createDevelopmentTask, createLiveSession, developmentTasks, joinLiveSession, leaveLiveSession, retryAnalysisRun, taskDetail, taskHandoff, bindEngineer, scopeItems, transcriptLines, lockScopeItem, rejectScopeItem, reproposeScopeItem, extractScope, updateScopeItem, createAutomationBuild, automationBuild as getAutomationBuild, automationPreviewRuns, createAutomationPreview, automationAppPreviews, previewChangeRequests, createPreviewChangeRequest, applyPreviewChange } from "@/lib/api";
 import { mergeAnalysisRuns, upsertAnalysisRun } from "@/lib/analysis-history";
 import { normalizePreviewFields } from "@/lib/preview-versions";
+import { scopeExtractionState, type ScopeExtractionResult } from "@/lib/scope-extraction";
 import { previewOutcome } from "@/lib/preview-outcome";
 import { summarizeEvents, unresolvedEvidence } from "@/lib/activity-feed";
 import { TabTranscriptCapture } from "./tab-transcript-capture";
@@ -99,8 +100,6 @@ function MeetingControls({ leave }: { leave: () => void }) {
   );
 }
 
-type Tab = "proposed" | "needs_evidence" | "locked" | "approved";
-
 export default function LiveWorkspace({ params }: { params: Promise<{ projectId: string }> }) {
   const { projectId } = use(params);
   const [sessions, setSessions] = useState<LiveSession[]>([]);
@@ -114,6 +113,31 @@ export default function LiveWorkspace({ params }: { params: Promise<{ projectId:
   const [transcript, setTranscript] = useState<TranscriptLine[]>([]);
   const [scope, setScope] = useState<ScopeItem[]>([]);
   const [scopeError, setScopeError] = useState("");
+  const [scopeRequest, setScopeRequest] = useState<{ sessionId: string; result: ScopeExtractionResult } | null>(null);
+  const [scopeSubmitting, setScopeSubmitting] = useState<string | null>(null);
+  const currentScopeResult = scopeRequest && scopeRequest.sessionId === selected?.id ? scopeRequest.result : null;
+  const scopeProgress = currentScopeResult ? scopeExtractionState(currentScopeResult) : null;
+  const scopeLoading = scopeSubmitting === selected?.id || Boolean(scopeProgress?.running);
+
+  useEffect(() => {
+    if (!scopeRequest || scopeRequest.sessionId !== selected?.id || !scopeExtractionState(scopeRequest.result).running) return;
+    let active = true;
+    const { sessionId, result } = scopeRequest;
+    const timer = window.setInterval(async () => {
+      try {
+        const run = await analysisRun(result.run_id);
+        if (!active) return;
+        if (run.status === "succeeded") {
+          const items = await scopeItems(sessionId);
+          if (active) setScope(items);
+        }
+        if (active) setScopeRequest({ sessionId, result: { run_id: run.id, status: run.status, error: run.error_message } });
+      } catch {
+        if (active) setScopeError("Could not refresh extraction progress. Please try again.");
+      }
+    }, 2500);
+    return () => { active = false; window.clearInterval(timer); };
+  }, [scopeRequest, selected?.id]);
   const [externalParticipantId, setExternalParticipantId] = useState("");
   const [editingScopeId, setEditingScopeId] = useState<string | null>(null);
   const [editingScopeTitle, setEditingScopeTitle] = useState("");
@@ -404,11 +428,28 @@ export default function LiveWorkspace({ params }: { params: Promise<{ projectId:
     }
     catch (e) { setScopeError(friendlyError(e, "Couldn’t mark you as the engineer.")); }
   }
-  async function runScopeExtraction() {
-    if (!selected) return;
+  async function runScopeExtraction(retry = false) {
+    if (!selected || scopeLoading) return;
+    const sessionId = selected.id;
+    setScopeSubmitting(sessionId);
     setScopeError("");
-    try { await extractScope(selected.id); setScope(await scopeItems(selected.id)); }
-    catch (e) { setScopeError(friendlyError(e, "Drafting from the transcript didn’t finish.")); }
+    try {
+      let result: ScopeExtractionResult;
+      if (retry && currentScopeResult?.status === "failed") {
+        const run = await retryAnalysisRun(currentScopeResult.run_id);
+        result = { run_id: run.id, status: run.status, error: run.error_message };
+      } else {
+        result = await extractScope(sessionId);
+      }
+      if (selectedIdRef.current !== sessionId) return;
+      setScopeRequest({ sessionId, result });
+      if (result.status === "succeeded") {
+        const items = await scopeItems(sessionId);
+        if (selectedIdRef.current === sessionId) setScope(items);
+      }
+    }
+    catch (e) { if (selectedIdRef.current === sessionId) setScopeError(friendlyError(e, "Drafting from the transcript didn’t finish.")); }
+    finally { setScopeSubmitting(current => current === sessionId ? null : current); }
   }
   async function scopeAction(item: ScopeItem, operation: (id: string) => Promise<ScopeItem>) {
     setScopeError("");
@@ -713,7 +754,7 @@ export default function LiveWorkspace({ params }: { params: Promise<{ projectId:
               <h2 className="ws-col-title" id="h-reqs">Requirements</h2>
               <span className="cap">Each one quotes the call.</span>
               {selected && transcript.length > 0 && (
-                <button type="button" className="btn btn-ghost btn-sm" style={{ marginLeft: "auto" }} onClick={() => void runScopeExtraction()}>Draft from transcript</button>
+                <button type="button" className="btn btn-ghost btn-sm" style={{ marginLeft: "auto" }} disabled={scopeLoading} onClick={() => void runScopeExtraction()}>{scopeLoading ? "Drafting requirements…" : "Draft from transcript"}</button>
               )}
             </div>
             <ReqTabs tabs={tabs} value={tab} onChange={setTab} label="Requirement status" panelId="req-panel" />
@@ -721,6 +762,8 @@ export default function LiveWorkspace({ params }: { params: Promise<{ projectId:
           <div className="ws-col-body" id="req-panel" role="tabpanel" aria-labelledby={`tab-req-panel-${tab}`}>
             <div className="ws-reqs-list">
               {scopeError && <p role="alert" className="notice notice-error">{scopeError}</p>}
+              {scopeLoading && <p role="status" aria-live="polite">Drafting requirements from the transcript…</p>}
+              {scopeProgress?.failed && <div role="alert" className="notice notice-error"><span>{scopeProgress.message}</span><button type="button" className="btn btn-secondary btn-sm" disabled={scopeLoading} onClick={() => void runScopeExtraction(true)}>Retry</button></div>}
               {selected && !isEngineer && tab !== "approved" && (
                 <div className="notice notice-info" style={{ flexDirection: "column" }}>
                   <span>Only the engineer on this call can approve, change or drop requirements.</span>

@@ -12,6 +12,64 @@ def settings(**overrides):
 
 
 @pytest.mark.anyio
+async def test_schema_diagnostics_omit_provider_values(monkeypatch, caplog):
+    async def fake(*_args):
+        return {"requirements": [{"title": "secret-customer-text", "statement": "secret-customer-text", "item_kind": "secret-invalid-value"}]}
+    monkeypatch.setattr("app.text_analysis._request_completion", fake)
+    with pytest.raises(HTTPException, match="requirements.0.item_kind"):
+        await analyze_text(settings(), TextAnalysisInput(source_text="private transcript"))
+    assert "type=literal_error" in caplog.text
+    assert "secret-" not in caplog.text
+    assert "private transcript" not in caplog.text
+
+
+def test_semantic_failure_retains_safe_stage_and_path():
+    from app.analysis_worker import _failure
+    code, message, retryable, _ = _failure(HTTPException(502, "Groq evidence semantic validation failed (requirements[1])"))
+    assert code == "semantic_validation"
+    assert "requirements[1]" in message
+    assert not retryable
+
+
+@pytest.mark.anyio
+async def test_retry_preserves_scope_kind_and_failed_parent(monkeypatch):
+    import uuid
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+    from app import agent_routes
+    from app.models import TextAnalysisRun
+
+    user = SimpleNamespace(id=uuid.uuid4())
+    previous = TextAnalysisRun(id=uuid.uuid4(), organization_id=uuid.uuid4(), project_id=uuid.uuid4(),
+        live_session_id=uuid.uuid4(), requested_by_user_id=user.id, status="failed", run_kind="scope",
+        request_hash="fixture", request_payload={"source_text": "Require email."}, provider="groq")
+    monkeypatch.setattr(agent_routes, "_authorized_analysis_run", lambda *_: previous)
+    monkeypatch.setattr(agent_routes, "require_membership", lambda *_: SimpleNamespace(role="owner"))
+    monkeypatch.setattr(agent_routes, "get_settings", settings)
+    db = MagicMock()
+    scope_state = SimpleNamespace(active_run_id=None)
+    db.scalar.side_effect = [None, scope_state]
+    async def process(run_id, **_):
+        run = db.add.call_args.args[0]
+        assert run.id == run_id
+        assert run.run_kind == "scope"
+        assert run.parent_run_id == previous.id
+        assert scope_state.active_run_id == run.id
+        db.get.return_value = run
+    monkeypatch.setattr(agent_routes, "process_run", process)
+    monkeypatch.setattr(agent_routes, "analysis_summary", lambda run: {"id": run.id})
+    await agent_routes.retry_analysis_run(previous.id, SimpleNamespace(user=user), db, "fixture-retry")
+    assert previous.status == "failed"
+
+    db.reset_mock()
+    db.scalar.side_effect = [None, scope_state]
+    with pytest.raises(HTTPException) as conflict:
+        await agent_routes.retry_analysis_run(previous.id, SimpleNamespace(user=user), db, "another-retry")
+    assert conflict.value.status_code == 409
+    db.add.assert_not_called()
+
+
+@pytest.mark.anyio
 async def test_ambiguous_analysis_returns_questions(monkeypatch):
     async def fake(*_args):
         return {"clarification_needed": True, "clarification_questions": ["Which users should have access?"], "requirements": [], "decisions": []}

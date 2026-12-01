@@ -433,6 +433,10 @@ def _failure(exc: Exception) -> tuple[str, str, bool, float | None]:
             return "provider_unavailable", "The text analysis provider is temporarily unavailable.", True, None
         if exc.status_code == 502:
             detail = str(exc.detail)
+            if detail.startswith("Groq evidence semantic validation failed"):
+                return "semantic_validation", detail, False, None
+            if detail == "Groq rejected the configured credentials":
+                return "provider_authentication", "The analysis provider rejected its configured credentials.", False, None
             if detail.startswith("Groq request rejected"):
                 return "provider_http_rejected", detail, False, None
             if detail.startswith("Groq returned malformed"):

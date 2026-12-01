@@ -1,4 +1,5 @@
 import { normalizePreviewFields } from "./preview-versions";
+import type { ScopeExtractionResult } from "./scope-extraction";
 
 export type User = { id: string; email: string; created_at: string };
 export type Organization = { id: string; name: string; slug: string; created_at: string };
@@ -75,7 +76,7 @@ export async function rejectScopeItem(itemId: string): Promise<ScopeItem> { retu
 export async function reproposeScopeItem(itemId: string): Promise<ScopeItem> { return request<ScopeItem>(`/scope-items/${itemId}/re-propose`, { method: "POST" }, true); }
 export async function updateScopeItem(itemId: string, update: { kind?: ScopeItem["kind"]; title?: string; body?: string; configuration?: Record<string, unknown> }): Promise<ScopeItem> { return request<ScopeItem>(`/scope-items/${itemId}`, { method: "PATCH", body: JSON.stringify(update) }, true); }
 export async function updateScopeConfiguration(itemId: string, configuration: Record<string, unknown>): Promise<ScopeItem> { return request<ScopeItem>(`/scope-items/${itemId}`, { method: "PATCH", body: JSON.stringify({ configuration }) }, true); }
-export async function extractScope(sessionId: string): Promise<{ run_id: string; status: string; items: string[]; withdrawn: string[]; questions: string[] }> { return request(`/live-sessions/${sessionId}/scope-extraction`, { method: "POST" }, true); }
+export async function extractScope(sessionId: string): Promise<ScopeExtractionResult> { return request(`/live-sessions/${sessionId}/scope-extraction`, { method: "POST" }, true); }
 export async function artifacts(sessionId: string): Promise<Artifact[]> { return request<Artifact[]>(`/live-sessions/${sessionId}/artifacts`); }
 export async function artifactDetail(artifactId: string): Promise<Artifact> { return request<Artifact>(`/artifacts/${artifactId}`); }
 export async function approveArtifact(artifactId: string): Promise<Artifact> { return request<Artifact>(`/artifacts/${artifactId}/approve`, { method: "POST" }, true); }
