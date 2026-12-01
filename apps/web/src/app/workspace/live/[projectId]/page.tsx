@@ -14,7 +14,7 @@ import { TabTranscriptCapture } from "./tab-transcript-capture";
 import { BusyLabel, EmptyState, ErrorNotice, StatusBadge } from "@/components/ui/primitives";
 import { IconCheck, IconList, IconLock, IconMic, IconNote, IconX, LogoMark } from "@/components/ui/icons";
 import {
-  DiagRow, DiagnosticsDrawer, FlowPreview, Readiness, ReqTabs, RequirementCard, TranscriptGroups, revealLine,
+  DiagRow, DiagnosticsDrawer, FlowPreview, NeedsEvidencePill, OverflowMenu, Readiness, ReqTabs, RequirementCard, TranscriptGroups, revealLine,
   type FlowStep, type QuoteView, type TranscriptGroupView,
 } from "@/components/workspace/parts";
 
@@ -143,10 +143,12 @@ export default function LiveWorkspace({ params }: { params: Promise<{ projectId:
   const [editingScopeTitle, setEditingScopeTitle] = useState("");
   const [editingScopeBody, setEditingScopeBody] = useState("");
   const [editingScopeKind, setEditingScopeKind] = useState<ScopeItem["kind"]>("proposal");
-  const [editingScopeConfiguration, setEditingScopeConfiguration] = useState("{}");
   const [automationBuild, setAutomationBuild] = useState<AutomationBuild | null>(null);
   const [compiled, setCompiled] = useState<CompiledSpecPreview | null>(null);
   const [specOpen, setSpecOpen] = useState(false);
+  const [diagConfigItemId, setDiagConfigItemId] = useState("");
+  const [diagConfigDraft, setDiagConfigDraft] = useState("{}");
+  const [diagConfigError, setDiagConfigError] = useState("");
   const [previewRuns, setPreviewRuns] = useState<AutomationPreviewRun[]>([]);
   const [previewLead, setPreviewLead] = useState('{"name":"Ada Lovelace","email":"ada@example.com","region":"NA"}');
   const [previewBusy, setPreviewBusy] = useState(false);
@@ -473,12 +475,28 @@ export default function LiveWorkspace({ params }: { params: Promise<{ projectId:
     try { const updated = await operation(item.id); setScope(old => old.map(row => row.id === updated.id ? updated : row)); }
     catch (e) { setScopeError(friendlyError(e, "That change didn’t save.")); }
   }
+  function startScopeEdit(item: ScopeItem) {
+    setEditingScopeId(item.id);
+    setEditingScopeTitle(item.title);
+    setEditingScopeBody(item.body);
+    setEditingScopeKind(item.kind);
+  }
+  /** Save the structured build configuration on its own, from Diagnostics. */
+  async function saveScopeConfiguration(item: ScopeItem, raw: string) {
+    setDiagConfigError("");
+    try {
+      let configuration: Record<string, unknown>;
+      try { configuration = JSON.parse(raw) as Record<string, unknown>; } catch { throw new Error("The build configuration isn’t valid JSON."); }
+      const updated = await updateScopeItem(item.id, { configuration });
+      setScope(old => old.map(row => row.id === updated.id ? updated : row));
+    } catch (e) { setDiagConfigError(friendlyError(e, "Couldn’t save the build configuration.")); }
+  }
   async function saveScopeEdit(item: ScopeItem) {
     setScopeError("");
     try {
-      let configuration: Record<string, unknown>;
-      try { configuration = JSON.parse(editingScopeConfiguration) as Record<string, unknown>; } catch { throw new Error("The build configuration isn’t valid JSON."); }
-      const updated = await updateScopeItem(item.id, { kind: editingScopeKind, title: editingScopeTitle.trim(), body: editingScopeBody.trim(), configuration });
+      // Wording only. The structured configuration is edited in Diagnostics, so
+      // saving an edit here must not touch it.
+      const updated = await updateScopeItem(item.id, { kind: editingScopeKind, title: editingScopeTitle.trim(), body: editingScopeBody.trim() });
       setScope(old => old.map(row => row.id === updated.id ? updated : row));
       setEditingScopeId(null);
     } catch (e) { setScopeError(friendlyError(e, "Couldn’t save your changes.")); }
@@ -592,11 +610,16 @@ export default function LiveWorkspace({ params }: { params: Promise<{ projectId:
   const needsEvidence = scope.filter(item => item.status === "needs_evidence");
   const approvedScope = scope.filter(item => item.status === "approved");
   const dropped = scope.filter(item => item.status === "rejected");
+  // needs_evidence items belong in Proposed: they are awaiting review and must stay
+  // reachable so they can be edited or dropped. With only two tabs they would
+  // otherwise be counted by the pill but visible nowhere. They sort first because
+  // they are the ones blocking the build.
+  const awaitingReview = [...needsEvidence, ...proposed];
   const tabs = [
-    { id: "proposed" as const, label: "Proposed", count: proposed.length },
+    { id: "proposed" as const, label: "Proposed", count: awaitingReview.length },
     { id: "approved" as const, label: "Approved", count: approvedScope.length },
   ];
-  const visibleScope = tab === "proposed" ? proposed : approvedScope;
+  const visibleScope = tab === "proposed" ? awaitingReview : approvedScope;
 
   const activeScopeTotal = proposed.length + needsEvidence.length + approvedScope.length;
   const segments: ("ok" | "wait" | "warn")[] = [...approvedScope.map(() => "ok" as const), ...proposed.map(() => "wait" as const), ...needsEvidence.map(() => "warn" as const)];
@@ -607,7 +630,7 @@ export default function LiveWorkspace({ params }: { params: Promise<{ projectId:
 
   // Automation preview: derived from structured configuration on requirements.
   const flow = (() => {
-    const trigger: FlowStep[] = []; const conditions: FlowStep[] = []; const actions: FlowStep[] = [];
+    const trigger: FlowStep[] = []; const fields: FlowStep[] = []; const conditions: FlowStep[] = []; const actions: FlowStep[] = [];
     // Approved steps come from the server's compiled spec, so what is previewed is
     // what would be built, with the provenance the compiler recorded.
     const spec = compiled?.specification;
@@ -615,7 +638,9 @@ export default function LiveWorkspace({ params }: { params: Promise<{ projectId:
       const line = element.evidence_line_ids?.[0] ? lineByLineId.get(element.evidence_line_ids[0]) : undefined;
       return {
         state: "on" as FlowStep["state"], pendingLabel: "Not approved", pendingTone: "neutral" as FlowStep["pendingTone"],
-        from: line ? clock(line.occurred_at) : undefined, onFrom: line ? () => focusLine(line.line_id) : undefined,
+        // Every compiled step shows the line it came from and jumps to it on click.
+        quote: line?.text, from: line ? clock(line.occurred_at) : undefined,
+        onFrom: line ? () => focusLine(line.line_id) : undefined,
       };
     };
     if (spec) {
@@ -623,8 +648,14 @@ export default function LiveWorkspace({ params }: { params: Promise<{ projectId:
         const what = String(element.event ?? element.type ?? "request");
         trigger.push({ key: `spec-t${i}`, label: `When: ${humanize(what).toLowerCase()}`, detail: typeof spec.name === "string" ? spec.name : undefined, ...fromCompiled(element) });
       });
-      const required = spec.fields.filter(field => field.required && typeof field.name === "string").map(field => String(field.name));
-      if (required.length) conditions.push({ key: "spec-f", label: "Has the required details", detail: Array.from(new Set(required)).join(", "), ...fromCompiled(spec.fields[0]) });
+      const seen = new Set<string>();
+      spec.fields.forEach((element, i) => {
+        const name = typeof element.name === "string" ? element.name : String(element.source ?? `field ${i + 1}`);
+        if (seen.has(name)) return;
+        seen.add(name);
+        const target = typeof element.target === "string" && element.target !== name ? ` → ${element.target}` : "";
+        fields.push({ key: `spec-fd${i}`, label: `${name}${target}`, detail: element.required ? "Required" : "Optional", ...fromCompiled(element) });
+      });
       spec.conditions.forEach((element, i) => conditions.push({ key: `spec-r${i}`, label: formatAutomationRoute(element), ...fromCompiled(element) }));
       spec.actions.forEach((element, i) => actions.push({
         key: `spec-a${i}`, label: `${humanize(String(element.type ?? "action"))}${element.system ? ` · ${String(element.system)}` : ""}`,
@@ -640,15 +671,16 @@ export default function LiveWorkspace({ params }: { params: Promise<{ projectId:
       const common = {
         state: "pending" as FlowStep["state"],
         pendingLabel: item.status === "needs_evidence" ? "Needs evidence" : "Not approved", pendingTone: (item.status === "needs_evidence" ? "warning" : "neutral") as FlowStep["pendingTone"],
-        from: line ? clock(line.occurred_at) : undefined, onFrom: line ? () => focusLine(line.line_id) : undefined,
+        quote: ev?.excerpt ?? line?.text, from: line ? clock(line.occurred_at) : undefined,
+        onFrom: line ? () => focusLine(line.line_id) : undefined,
       };
       const trig = config.trigger as Record<string, unknown> | undefined;
       if (trig && typeof trig === "object") {
         const what = String(trig.event ?? trig.type ?? "request");
         trigger.push({ key: `${item.id}-t`, label: `When: ${humanize(what).toLowerCase()}`, detail: typeof config.name === "string" ? config.name : item.title, ...common });
       }
-      const fields = Array.isArray(config.required_fields) ? config.required_fields.filter((f): f is string => typeof f === "string") : [];
-      if (fields.length) conditions.push({ key: `${item.id}-f`, label: "Has the required details", detail: fields.join(", "), ...common });
+      const required = Array.isArray(config.required_fields) ? config.required_fields.filter((f): f is string => typeof f === "string") : [];
+      required.forEach((name, i) => fields.push({ key: `${item.id}-fd${i}`, label: name, detail: "Required", ...common }));
       const rules = Array.isArray(config.routing_rules) ? config.routing_rules as Record<string, unknown>[] : [];
       rules.forEach((rule, i) => conditions.push({ key: `${item.id}-r${i}`, label: formatAutomationRoute(rule), ...common }));
       const acts = Array.isArray(config.actions) ? config.actions as Record<string, unknown>[] : [];
@@ -657,9 +689,9 @@ export default function LiveWorkspace({ params }: { params: Promise<{ projectId:
         detail: i === acts.length - 1 && typeof config.failure_behavior === "string" ? config.failure_behavior : undefined, ...common,
       }));
     }
-    return { trigger, conditions, actions: [{ key: "all", steps: actions }] };
+    return { trigger, fields, conditions, actions: [{ key: "all", steps: actions }] };
   })();
-  const flowEmpty = flow.trigger.length + flow.conditions.length + flow.actions[0].steps.length === 0;
+  const flowEmpty = flow.trigger.length + flow.fields.length + flow.conditions.length + flow.actions[0].steps.length === 0;
 
   const lastLine = transcript[transcript.length - 1];
   const diagTone: "ok" | "warn" | "off" = error || voiceError || automationBuild?.status === "failed" ? "warn" : selected?.status === "active" ? "ok" : "off";
@@ -677,11 +709,14 @@ export default function LiveWorkspace({ params }: { params: Promise<{ projectId:
     <div className="ws">
       <header className="ws-top">
         <Link href="/workspace" aria-label="All workspaces" style={{ display: "flex" }}><LogoMark /></Link>
-        <nav aria-label="Breadcrumb" className="ws-crumbs">
-          <Link href="/workspace">Workspaces</Link>
-          <span className="sep" aria-hidden>/</span>
-          <strong>Live call</strong>
-        </nav>
+        <div style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0 }}>
+          <nav aria-label="Breadcrumb" className="ws-crumbs">
+            <Link href="/workspace">Workspaces</Link>
+            <span className="sep" aria-hidden>/</span>
+            <strong>Live call</strong>
+          </nav>
+          <p className="cap" style={{ margin: 0 }}>Read what the client said, approve the requirements that quote it, then build.</p>
+        </div>
         {selected && (
           <span className={`badge ${selected.status === "active" ? "badge-outline" : "badge-muted"}`}>
             <span className={`dot ${selected.status === "active" ? "dot-live" : selected.status === "failed" ? "dot-warn" : "dot-off"}`} />
@@ -791,14 +826,13 @@ export default function LiveWorkspace({ params }: { params: Promise<{ projectId:
           <div className="ws-reqs-head">
             <div style={{ display: "flex", alignItems: "center", gap: 10, minHeight: 48 }}>
               <h2 className="ws-col-title" id="h-reqs">Requirements</h2>
-              <span className="cap">Each one quotes the call.</span>
+              <span style={{ marginLeft: "auto" }}><NeedsEvidencePill count={needsEvidence.length} /></span>
             </div>
             <ReqTabs tabs={tabs} value={tab} onChange={setTab} label="Requirement status" panelId="req-panel" />
           </div>
           <div className="ws-col-body" id="req-panel" role="tabpanel" aria-labelledby={`tab-req-panel-${tab}`}>
             <div className="ws-reqs-list">
               {scopeError && <p role="alert" className="notice notice-error">{scopeError}</p>}
-              {needsEvidence.length > 0 && <p role="status" className="notice notice-warning">{needsEvidence.length} requirement{needsEvidence.length === 1 ? " needs" : "s need"} evidence before approval or build.</p>}
               {scopeLoading && <p role="status" aria-live="polite">Drafting requirements from the transcript…</p>}
               {scopeProgress?.failed && <div role="alert" className="notice notice-error"><span>{scopeProgress.message}</span><button type="button" className="btn btn-secondary btn-sm" disabled={scopeLoading} onClick={() => void runScopeExtraction(true)}>Retry</button></div>}
               {selected && !isEngineer && tab !== "approved" && (
@@ -846,11 +880,6 @@ export default function LiveWorkspace({ params }: { params: Promise<{ projectId:
                               <label className="field-label" htmlFor={`body-${item.id}`}>Details</label>
                               <textarea id={`body-${item.id}`} className="textarea" value={editingScopeBody} onChange={e => setEditingScopeBody(e.target.value)} />
                             </div>
-                            <div className="field">
-                              <label className="field-label" htmlFor={`config-${item.id}`}>Structured build configuration (JSON)</label>
-                              <textarea id={`config-${item.id}`} className="textarea mono" value={editingScopeConfiguration} onChange={e => setEditingScopeConfiguration(e.target.value)} />
-                              <span className="field-hint">Optional. Describes the trigger, conditions and actions the build uses.</span>
-                            </div>
                             <div className="card-actions">
                               <button type="submit" className="btn btn-primary btn-sm">Save edit</button>
                               <button type="button" className="btn btn-ghost btn-sm" onClick={() => setEditingScopeId(null)}>Cancel</button>
@@ -871,15 +900,24 @@ export default function LiveWorkspace({ params }: { params: Promise<{ projectId:
                                 <button type="button" className="btn btn-primary btn-sm" title="Approve this requirement for the build" onClick={() => void scopeAction(item, approveScopeItem)}>
                                   <IconCheck />Approve
                                 </button>
-                                <button type="button" className="btn btn-secondary btn-sm" onClick={() => { setEditingScopeId(item.id); setEditingScopeTitle(item.title); setEditingScopeBody(item.body); setEditingScopeKind(item.kind); setEditingScopeConfiguration(JSON.stringify(item.configuration ?? {}, null, 2)); }}>Needs work</button>
-                                <button type="button" className="btn btn-danger btn-sm" style={{ marginLeft: "auto" }} onClick={() => void scopeAction(item, rejectScopeItem)}>Drop</button>
+                                <span style={{ marginLeft: "auto" }}>
+                                  <OverflowMenu label={`More actions for ${item.title}`} actions={[
+                                    { key: "edit", label: "Edit wording", onSelect: () => startScopeEdit(item) },
+                                    { key: "drop", label: "Drop", danger: true, onSelect: () => void scopeAction(item, rejectScopeItem) },
+                                  ]} />
+                                </span>
                               </div>
                             )}
                             {isEngineer && item.status === "needs_evidence" && (
                               <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                                 <div className="card-actions">
                                   <button type="button" className="btn btn-primary btn-sm" disabled aria-describedby={`why-${item.id}`}><IconLock />Approve</button>
-                                  <button type="button" className="btn btn-danger btn-sm" style={{ marginLeft: "auto" }} onClick={() => void scopeAction(item, rejectScopeItem)}>Drop</button>
+                                  <span style={{ marginLeft: "auto" }}>
+                                    <OverflowMenu label={`More actions for ${item.title}`} actions={[
+                                      { key: "edit", label: "Edit wording", onSelect: () => startScopeEdit(item) },
+                                      { key: "drop", label: "Drop", danger: true, onSelect: () => void scopeAction(item, rejectScopeItem) },
+                                    ]} />
+                                  </span>
                                 </div>
                                 <span className="btn-hint" id={`why-${item.id}`}>Add a supporting quote to approve this.</span>
                               </div>
@@ -1068,7 +1106,7 @@ export default function LiveWorkspace({ params }: { params: Promise<{ projectId:
                     <BusyLabel busy={buildRunning} idle="Build and test" working="Building…" />
                   </button>
                   {!buildRunning && <span className="btn-hint" id="build-hint">{approvedScope.length ? `${approvedScope.length} approved requirement${approvedScope.length === 1 ? "" : "s"} will be compiled.` : "Approve a requirement to build."}</span>}
-                  {compiled?.missing.length ? <p role="alert" className="notice notice-warning">{compiled.missing.join(" ")}</p> : null}
+                  {approvedScope.length > 0 && compiled?.missing.length ? <p role="alert" className="notice notice-warning">{compiled.missing.join(" ")}</p> : null}
                   {buildError && <p role="alert" className="inline-error">{buildError}</p>}
                   {automationBuild && (
                     <p role="status" className="t-small" style={{ display: "flex", alignItems: "center", gap: 8 }}>
@@ -1086,26 +1124,21 @@ export default function LiveWorkspace({ params }: { params: Promise<{ projectId:
 
             <div className="ws-section" style={{ gap: 16 }}>
               <span style={{ fontSize: 13, fontWeight: 600 }}>Automation preview</span>
-              <FlowPreview trigger={flow.trigger} conditions={flow.conditions} actions={flow.actions} />
+              <FlowPreview trigger={flow.trigger} fields={flow.fields} conditions={flow.conditions} actions={flow.actions} />
               <p className="btn-hint">{flowEmpty ? "The preview fills in as requirements describe a trigger, conditions and actions." : "Solid steps are compiled from approved requirements. Dashed steps join the build once approved."}</p>
               {compiled?.unmapped.length ? (
-                <div className="stack" style={{ gap: 6 }} data-testid="unmapped-approved">
-                  <span className="btn-hint">{compiled.unmapped.length} approved requirement{compiled.unmapped.length === 1 ? " is" : "s are"} not part of the automation:</span>
+                <div role="status" className="notice notice-warning stack" style={{ gap: 6 }} data-testid="unmapped-approved">
+                  <strong>{compiled.unmapped.length} approved item{compiled.unmapped.length === 1 ? "" : "s"} not yet automatable</strong>
                   <ul className="stack" style={{ gap: 4, margin: 0, paddingLeft: 18 }}>
                     {compiled.unmapped.map((entry, i) => (
                       <li key={entry.source_scope_item_ids[0] ?? i} className="t-small">
-                        <strong>{entry.title ?? "Untitled requirement"}</strong> — {entry.reason}
+                        {entry.title ?? "Untitled requirement"} — {entry.reason}
                       </li>
                     ))}
                   </ul>
+                  <span className="btn-hint">They stay approved and are recorded with the build. They just produce no automation step.</span>
                 </div>
               ) : null}
-              {compiled?.specification && (
-                <details open={specOpen} onToggle={event => setSpecOpen((event.currentTarget as HTMLDetailsElement).open)}>
-                  <summary className="btn-hint">Compiled specification</summary>
-                  <pre className="mono t-small" style={{ overflowX: "auto", maxHeight: 320 }}>{JSON.stringify(compiled.specification, null, 2)}</pre>
-                </details>
-              )}
             </div>
 
             <div className="ws-divider" />
@@ -1210,6 +1243,49 @@ export default function LiveWorkspace({ params }: { params: Promise<{ projectId:
         <DiagRow label="Voice assistant" detail={agent === "disabled" ? "Unavailable on this workspace" : `Currently ${agentLabel}`} tone={agent === "failed" ? "warn" : agent === "disabled" || agent === "off" ? "off" : "ok"} status={agent === "failed" ? "Needs attention" : humanize(agentLabel)} />
         <DiagRow label="Build" detail={automationBuild ? `${BUILD_LABEL[automationBuild.status]}${totalChecks ? ` · ${passedChecks} of ${totalChecks} checks passed` : ""}` : "Not built yet"} tone={automationBuild?.status === "failed" ? "warn" : automationBuild?.status === "succeeded" ? "ok" : "off"} status={automationBuild?.status === "failed" ? "Needs attention" : automationBuild ? "Normal" : "Idle"} />
         {(error || voiceError) && <DiagRow label="Last problem" detail={error || voiceError} tone="warn" status="Needs attention" />}
+        {compiled?.specification && (
+          <details className="disclosure" style={{ paddingTop: 12, borderTop: "1px solid var(--gray-200)" }}
+            open={specOpen} onToggle={event => setSpecOpen((event.currentTarget as HTMLDetailsElement).open)}>
+            <summary>Compiled specification</summary>
+            <pre className="mono t-small" style={{ overflowX: "auto", maxHeight: 320, marginTop: 8 }} data-testid="compiled-spec-json">{JSON.stringify(compiled.specification, null, 2)}</pre>
+          </details>
+        )}
+        {isEngineer && scope.length > 0 && (
+          <details className="disclosure" style={{ paddingTop: 12, borderTop: "1px solid var(--gray-200)" }}>
+            <summary>Structured build configuration</summary>
+            <div className="stack" style={{ gap: 8, marginTop: 8 }} data-testid="diag-config-editor">
+              <p className="t-small muted">Advanced. Describes the trigger, fields, conditions and actions the build compiles. The main view needs none of this.</p>
+              <div className="field">
+                <label className="field-label" htmlFor="diag-config-item">Requirement</label>
+                <select id="diag-config-item" className="select" value={diagConfigItemId}
+                  onChange={event => {
+                    const next = event.target.value;
+                    setDiagConfigItemId(next);
+                    setDiagConfigError("");
+                    const item = scope.find(row => row.id === next);
+                    setDiagConfigDraft(JSON.stringify(item?.configuration ?? {}, null, 2));
+                  }}>
+                  <option value="">Choose a requirement</option>
+                  {scope.filter(item => item.status !== "rejected").map(item => <option key={item.id} value={item.id}>{item.title}</option>)}
+                </select>
+              </div>
+              {diagConfigItemId && (
+                <>
+                  <div className="field">
+                    <label className="field-label" htmlFor="diag-config-json">Configuration JSON</label>
+                    <textarea id="diag-config-json" className="textarea mono" rows={12} value={diagConfigDraft} onChange={event => setDiagConfigDraft(event.target.value)} />
+                  </div>
+                  {diagConfigError && <p role="alert" className="inline-error">{diagConfigError}</p>}
+                  <button type="button" className="btn btn-secondary btn-sm" style={{ alignSelf: "flex-start" }}
+                    onClick={() => {
+                      const item = scope.find(row => row.id === diagConfigItemId);
+                      if (item) void saveScopeConfiguration(item, diagConfigDraft);
+                    }}>Save configuration</button>
+                </>
+              )}
+            </div>
+          </details>
+        )}
         <details className="disclosure" style={{ paddingTop: 12, borderTop: "1px solid var(--gray-200)" }}>
           <summary>Recent activity</summary>
           {events.length === 0 ? <p className="t-small muted" style={{ marginTop: 8 }}>Nothing has happened in this meeting yet.</p> : (

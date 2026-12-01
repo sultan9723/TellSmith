@@ -6,7 +6,7 @@ without running a live call, LiveKit or any provider.
 
 Credentials come from the environment and are never defaulted or printed:
 
-    $env:TELLSMITH_DEMO_EMAIL='demo@example.invalid'
+    $env:TELLSMITH_DEMO_EMAIL='demo@example.com'
     $env:TELLSMITH_DEMO_PASSWORD='<a long passphrase>'
     $env:PYTHONPATH='.'
     python evaluation/seed_demo.py
@@ -22,11 +22,13 @@ import sys
 import uuid
 from datetime import datetime, timedelta, timezone
 
+from pydantic import ValidationError
 from sqlalchemy import select
 
 from app.auth import hash_password
 from app.config import get_settings
 from app.db import SessionLocal
+from app.schemas import LoginInput
 from app.models import LiveSession, LiveSessionEvent, LiveSessionParticipant, Membership, Organization, Project, TranscriptLine, User
 
 DEMO_ORG_SLUG = "tellsmith-demo"
@@ -80,6 +82,13 @@ def seed(force: bool) -> int:
         sys.exit("Refusing to seed demo data with APP_ENV=production.")
 
     email = _required_env("TELLSMITH_DEMO_EMAIL")
+    # Validate through the same type the login endpoint uses. Writing the user row
+    # directly would otherwise happily create an account that /auth/login rejects
+    # with 422 -- reserved domains such as .invalid fail here, not at seed time.
+    try:
+        email = str(LoginInput(email=email, password="placeholder").email)
+    except ValidationError:
+        sys.exit(f"TELLSMITH_DEMO_EMAIL is not an address the API will accept at login: {email}")
     password = _required_env("TELLSMITH_DEMO_PASSWORD")
     if len(password) < MIN_PASSWORD_LENGTH:
         sys.exit(f"TELLSMITH_DEMO_PASSWORD must be at least {MIN_PASSWORD_LENGTH} characters, matching registration.")

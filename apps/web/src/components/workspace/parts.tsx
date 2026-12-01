@@ -2,7 +2,7 @@
 
 import { useId, useState, type KeyboardEvent, type ReactNode } from "react";
 import { StatusBadge, type ReqStatus } from "@/components/ui/primitives";
-import { IconAlert, IconBack, IconBolt, IconBranch, IconChevronUp, IconPlay, IconPulse } from "@/components/ui/icons";
+import { IconAlert, IconBack, IconBolt, IconBranch, IconChevronUp, IconList, IconPlay, IconPulse } from "@/components/ui/icons";
 
 /* ---------------- Transcript ---------------- */
 
@@ -63,6 +63,47 @@ export function ReqTabs<T extends string>({ tabs, value, onChange, label, panelI
         </button>
       ))}
     </div>
+  );
+}
+
+/* ---------------- Secondary actions ---------------- */
+
+export type OverflowAction = { key: string; label: string; onSelect: () => void; danger?: boolean };
+
+/** Secondary card actions behind a "..." button, so each card has one primary action. */
+export function OverflowMenu({ actions, label }: { actions: OverflowAction[]; label: string }) {
+  const [open, setOpen] = useState(false);
+  const panelId = useId();
+  if (!actions.length) return null;
+  return (
+    <span className="overflow" style={{ position: "relative", display: "inline-flex" }}>
+      <button type="button" className="btn btn-ghost btn-sm" aria-haspopup="menu" aria-expanded={open}
+        aria-controls={panelId} aria-label={label} onClick={() => setOpen(value => !value)}>&#8230;</button>
+      {open && (
+        <span id={panelId} role="menu" className="overflow-menu"
+          style={{ position: "absolute", top: "100%", right: 0, zIndex: 20, display: "flex", flexDirection: "column",
+                   minWidth: 160, padding: 4, borderRadius: 8, background: "var(--surface, #fff)",
+                   border: "1px solid var(--gray-300, #d4d4d4)", boxShadow: "0 6px 20px rgba(0,0,0,0.12)" }}
+          onMouseLeave={() => setOpen(false)}>
+          {actions.map(action => (
+            <button key={action.key} type="button" role="menuitem" className="btn btn-ghost btn-sm"
+              style={{ justifyContent: "flex-start", color: action.danger ? "var(--danger-text, #b4232a)" : undefined }}
+              onClick={() => { setOpen(false); action.onSelect(); }}>{action.label}</button>
+          ))}
+        </span>
+      )}
+    </span>
+  );
+}
+
+/** Count of requirements blocked on evidence. Renders nothing at zero. */
+export function NeedsEvidencePill({ count }: { count: number }) {
+  if (count <= 0) return null;
+  return (
+    <span className="badge badge-warning" data-testid="needs-evidence-pill"
+      style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+      <IconAlert size={12} />{count} need{count === 1 ? "s" : ""} evidence
+    </span>
   );
 }
 
@@ -145,7 +186,9 @@ export type FlowStep = {
   key: string; label: string; detail?: string;
   state: "runs" | "on" | "idle" | "pending";
   pendingLabel?: string; pendingTone?: "warning" | "neutral";
-  runsLabel?: string; from?: string; onFrom?: () => void;
+  // quote is the verbatim line this step was compiled from. Clicking it jumps to
+  // that line in the transcript, so every step in the preview is traceable.
+  runsLabel?: string; from?: string; quote?: string; onFrom?: () => void;
 };
 export type FlowGroup = { key: string; label?: string; active?: boolean; steps: FlowStep[] };
 
@@ -160,7 +203,15 @@ function StepView({ step }: { step: FlowStep }) {
         )}
       </div>
       {step.detail && <span className="step-detail">{step.detail}</span>}
-      {step.onFrom && step.from && <button type="button" className="step-from" onClick={step.onFrom}>Said at {step.from}</button>}
+      {step.quote && step.onFrom && (
+        <button type="button" className="step-quote" onClick={step.onFrom} title="Jump to this line in the transcript">
+          <span className="step-quote-text">&ldquo;{step.quote}&rdquo;</span>
+          <span className="step-from-meta">{step.from ? `Said at ${step.from}` : "Show in transcript"}<IconBack size={12} /></span>
+        </button>
+      )}
+      {step.quote && !step.onFrom && <span className="step-quote"><span className="step-quote-text">&ldquo;{step.quote}&rdquo;</span></span>}
+      {!step.quote && step.onFrom && step.from && <button type="button" className="step-from" onClick={step.onFrom}>Said at {step.from}</button>}
+      {!step.quote && step.state === "on" && <span className="step-detail muted">No quote recorded for this step.</span>}
     </div>
   );
 }
@@ -180,12 +231,15 @@ function StageEmpty({ text }: { text: string }) {
   return <div className="step" data-state="pending"><span className="step-detail">{text}</span></div>;
 }
 
-export function FlowPreview({ trigger, conditions, actions }: { trigger: FlowStep[]; conditions: FlowStep[]; actions: FlowGroup[] }) {
+export function FlowPreview({ trigger, fields, conditions, actions }: { trigger: FlowStep[]; fields?: FlowStep[]; conditions: FlowStep[]; actions: FlowGroup[] }) {
   const actionCount = actions.reduce((n, g) => n + g.steps.length, 0);
   return (
     <div style={{ display: "flex", flexDirection: "column" }}>
       <Stage icon={<IconBolt />} label="Trigger" rail>
         {trigger.length ? trigger.map(s => <StepView key={s.key} step={s} />) : <StageEmpty text="No trigger agreed yet." />}
+      </Stage>
+      <Stage icon={<IconList />} label="Fields" rail>
+        {fields?.length ? fields.map(s => <StepView key={s.key} step={s} />) : <StageEmpty text="No fields agreed yet." />}
       </Stage>
       <Stage icon={<IconBranch />} label="Conditions" rail>
         {conditions.length ? conditions.map(s => <StepView key={s.key} step={s} />) : <StageEmpty text="No conditions. Every request continues." />}
