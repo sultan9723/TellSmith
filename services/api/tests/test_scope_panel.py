@@ -277,3 +277,93 @@ def test_worker_recovers_successful_scope_result_without_provider_retry(monkeypa
             assert state.last_processed_line_id == "restart-line"
             assert state.active_run_id is None
             assert len(items) == 1
+
+
+def test_reworded_requirement_is_skipped_as_a_duplicate_and_recorded(monkeypatch):
+    """Extraction re-run over a growing transcript restates requirements.
+
+    The dedupe_key hash misses a rewording, and the old code skipped silently.
+    """
+    monkeypatch.setattr("app.live_routes.get_settings", lambda: Settings(groq_model="test-model", groq_api_key="test-key"))
+    titles = iter(["Route inbound leads by region", "Route inbound leads by region."])
+
+    async def fake_process(run_id, analyzer=None, db=None, **_kwargs):
+        run = db.get(TextAnalysisRun, run_id)
+        run.status = "succeeded"
+        run.attempts = 1
+        run.result = {"clarification_needed": False, "clarification_questions": [], "decisions": [], "automation_spec": None,
+                      "requirements": [{"title": next(titles), "statement": "Route inbound leads to the regional queue.",
+                                        "evidence": [{"excerpt": "Route inbound leads to the regional queue."}]}]}
+        db.commit()
+
+    monkeypatch.setattr("app.live_routes.process_run", fake_process)
+    with TestClient(app) as client:
+        headers, session = _account(client, "dedupe-title")
+        for index, text in enumerate(("Route inbound leads to the regional queue.", "And reject the rest."), start=1):
+            assert client.post(f"/api/v1/live-sessions/{session['id']}/transcript-lines", json={
+                "line_id": f"dedupe-{index}", "speaker_external_participant_id": "client-1",
+                "occurred_at": datetime.now(timezone.utc).isoformat(), "text": text,
+            }, headers=headers).status_code == 201
+            assert client.post(f"/api/v1/live-sessions/{session['id']}/scope-extraction", headers=headers).status_code == 200
+
+        items = client.get(f"/api/v1/live-sessions/{session['id']}/scope-items").json()
+        proposals = [item for item in items if item["kind"] in {"proposal", "problem"}]
+        assert len(proposals) == 1, [item["title"] for item in proposals]
+        events = [entry["type"] for entry in client.get(f"/api/v1/live-sessions/{session['id']}/events").json()]
+        assert "scope.item.duplicate_skipped" in events
+
+
+def test_extracted_problem_kind_is_materialized(monkeypatch):
+    monkeypatch.setattr("app.live_routes.get_settings", lambda: Settings(groq_model="test-model", groq_api_key="test-key"))
+
+    async def fake_process(run_id, analyzer=None, db=None, **_kwargs):
+        run = db.get(TextAnalysisRun, run_id)
+        run.status = "succeeded"
+        run.attempts = 1
+        run.result = {"clarification_needed": False, "clarification_questions": [], "decisions": [], "automation_spec": None,
+                      "requirements": [
+                          {"title": "Leads are lost before anyone responds", "item_kind": "problem",
+                           "statement": "Inbound leads are lost before anyone responds.",
+                           "evidence": [{"excerpt": "Inbound leads are lost before anyone responds."}]},
+                          {"title": "Validate every inbound lead", "item_kind": "requirement",
+                           "statement": "Validate name, email and region on every inbound lead.",
+                           "evidence": [{"excerpt": "Validate name, email and region on every inbound lead."}]},
+                      ]}
+        db.commit()
+
+    monkeypatch.setattr("app.live_routes.process_run", fake_process)
+    with TestClient(app) as client:
+        headers, session = _account(client, "problem-kind")
+        for index, text in enumerate(("Inbound leads are lost before anyone responds.",
+                                      "Validate name, email and region on every inbound lead."), start=1):
+            assert client.post(f"/api/v1/live-sessions/{session['id']}/transcript-lines", json={
+                "line_id": f"kind-{index}", "speaker_external_participant_id": "client-1",
+                "occurred_at": datetime.now(timezone.utc).isoformat(), "text": text,
+            }, headers=headers).status_code == 201
+        assert client.post(f"/api/v1/live-sessions/{session['id']}/scope-extraction", headers=headers).status_code == 200
+        kinds = {item["kind"] for item in client.get(f"/api/v1/live-sessions/{session['id']}/scope-items").json()}
+        assert "problem" in kinds and "proposal" in kinds
+
+
+def test_scope_item_response_carries_quote_speaker_and_timestamp(monkeypatch):
+    """The workspace renders evidence from these three fields on both paths."""
+    monkeypatch.setattr("app.live_routes.get_settings", lambda: Settings(livekit_url="http://livekit", livekit_api_key="test-livekit-key", livekit_api_secret="test-only-livekit-secret-1234567890"))
+    monkeypatch.setattr("app.live_routes.call_media", lambda *args, **kwargs: None)
+    with TestClient(app) as client:
+        headers, session = _account(client, "evidence-shape")
+        occurred = datetime.now(timezone.utc)
+        assert client.post(f"/api/v1/live-sessions/{session['id']}/transcript-lines", json={
+            "line_id": "shape-1", "speaker_external_participant_id": "client-7",
+            "occurred_at": occurred.isoformat(), "text": "We need regional routing.",
+        }, headers=headers).status_code == 201
+        item = client.post(f"/api/v1/live-sessions/{session['id']}/scope-items", json={
+            "title": "Regional routing", "body": "Route by region", "evidence_line_ids": ["shape-1"],
+        }, headers=headers)
+        assert item.status_code == 201, item.text
+        evidence = item.json()["evidence"][0]
+        assert evidence["excerpt"] == "We need regional routing."
+        assert evidence["speaker_id"] == "client-7"
+        assert evidence["timestamp"] is not None
+        # Same shape as the extraction path, and no "None" string for a null participant.
+        assert evidence["line_ids"] == ["shape-1"]
+        assert evidence["speaker_participant_id"] is None

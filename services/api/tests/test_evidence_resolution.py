@@ -5,7 +5,7 @@ Pure-function tests: TranscriptLine rows are built in memory, no database needed
 import uuid
 from datetime import datetime, timedelta, timezone
 
-from app.live_routes import _question_title, _resolve_evidence, _resolve_excerpt
+from app.live_routes import _dedupe_title, _question_title, _resolve_evidence, _resolve_excerpt, _similar_existing
 from app.models import TranscriptLine
 
 T0 = datetime(2026, 11, 30, 14, 0, tzinfo=timezone.utc)
@@ -94,3 +94,45 @@ def test_question_titles_carry_the_question_not_a_placeholder():
     long = "Which of the seventeen regional sales teams should receive leads from the partner portal integration"
     title = _question_title(long + "?")
     assert len(title) <= 80 and title.endswith("…")
+
+
+class _Item:
+    """Minimal stand-in: _similar_existing only reads .title and .id."""
+
+    def __init__(self, title: str):
+        self.id = uuid.uuid4()
+        self.title = title
+
+
+def test_dedupe_title_normalises_case_punctuation_and_spacing():
+    assert _dedupe_title("  Route   NA leads!  ") == "route na leads"
+    assert _dedupe_title("Route, NA: leads.") == _dedupe_title("route na leads")
+    assert _dedupe_title(None) == ""
+
+
+def test_similar_existing_collapses_rewordings_of_one_requirement():
+    existing = [_Item("Route inbound leads by region")]
+    assert _similar_existing("Route inbound leads by region.", existing) is existing[0]
+    assert _similar_existing("route inbound leads by  region", existing) is existing[0]
+
+
+def test_similar_existing_keeps_distinct_requirements_apart():
+    existing = [_Item("Route inbound leads by region")]
+    assert _similar_existing("Reject leads missing an email address", existing) is None
+    assert _similar_existing("Capture the lead priority field", existing) is None
+
+
+def test_similar_existing_keeps_enumerated_requirements_apart():
+    """A trailing number is a different requirement, not a reworded one.
+
+    "Queue evidence 1" and "Queue evidence 2" differ by one character in sixteen,
+    so a character-ratio comparison alone would wrongly merge them.
+    """
+    existing = [_Item("Queue evidence 1")]
+    assert _similar_existing("Queue evidence 2", existing) is None
+    assert _similar_existing("Queue evidence 1", existing) is existing[0]
+
+
+def test_similar_existing_ignores_untitled_and_empty_candidates():
+    assert _similar_existing("", [_Item("Route inbound leads by region")]) is None
+    assert _similar_existing("Route inbound leads by region", [_Item("   ")]) is None
