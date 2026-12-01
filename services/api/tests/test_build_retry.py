@@ -40,6 +40,8 @@ def isolated(monkeypatch):
             item = client.post(f"/api/v1/live-sessions/{meeting['id']}/scope-items", headers=headers,
                                json={"title": "Lead routing", "body": "Route NA leads", "configuration": config()}).json()
             client.post(f"/api/v1/scope-items/{item['id']}/lock", headers=headers).raise_for_status()
+            # Approval is what selects a requirement for the build.
+            client.post(f"/api/v1/scope-items/{item['id']}/approve", headers=headers).raise_for_status()
             response = client.post(f"/api/v1/live-sessions/{meeting['id']}/automation-builds", headers=headers,
                                    json={"scope_item_ids": [item['id']]})
             response.raise_for_status()

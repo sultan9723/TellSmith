@@ -1,4 +1,5 @@
 import { normalizePreviewFields } from "./preview-versions";
+import type { ScopeExtractionResult } from "./scope-extraction";
 
 export type User = { id: string; email: string; created_at: string };
 export type Organization = { id: string; name: string; slug: string; created_at: string };
@@ -9,7 +10,7 @@ export type TranscriptLine = { id: string; live_session_id: string; line_id: str
 export type ScopeItem = { id: string; organization_id: string; project_id: string; live_session_id: string; kind: "problem" | "proposal" | "question"; title: string; body: string; status: "proposed" | "locked" | "rejected" | "needs_evidence" | "approved"; evidence: Record<string, string>[]; configuration: Record<string, unknown>; supersedes_item_id: string | null; rejection_reason: string | null; created_by_user_id: string | null; locked_by_user_id: string | null; locked_at: string | null; created_at: string; updated_at: string };
 
 // TODO(backend-review-state): enable these calls when the backend branch adds the review endpoints.
-export async function approveScopeItem(itemId: string): Promise<ScopeItem> { void itemId; throw new Error("Requirement approval is not available yet."); }
+export async function approveScopeItem(itemId: string): Promise<ScopeItem> { return request<ScopeItem>(`/scope-items/${itemId}/approve`, { method: "POST" }, true); }
 export async function requestScopeItemWork(itemId: string): Promise<ScopeItem> { void itemId; throw new Error("Needs-work review is not available yet."); }
 export type AutomationBuild = { id: string; organization_id: string; project_id: string; live_session_id: string; requested_by_user_id: string; selected_scope_item_ids: string[]; scope_snapshot: Record<string, unknown>; scope_hash: string; specification: Record<string, unknown>; workflow_hash: string | null; n8n_workflow_id: string | null; status: "queued" | "importing" | "testing" | "succeeded" | "failed" | "cancelled" | "outdated"; attempt: number; test_results: Record<string, Record<string, unknown>>; error_code: string | null; error_message: string | null; created_at: string; started_at: string | null; completed_at: string | null; updated_at: string };
 export type AutomationPreviewRun = { id: string; organization_id: string; project_id: string; live_session_id: string; build_id: string; requested_by_user_id: string; input_payload: Record<string, unknown>; scope_hash: string; workflow_hash: string; n8n_workflow_id: string; status: "queued" | "running" | "succeeded" | "failed" | "outdated"; execution_id: string | null; result: Record<string, unknown>; error_code: string | null; error_message: string | null; created_at: string; started_at: string | null; completed_at: string | null; updated_at: string };
@@ -69,13 +70,13 @@ export async function bindEngineer(sessionId: string, participantId: string): Pr
 export async function transcriptLines(sessionId: string): Promise<TranscriptLine[]> { return request<TranscriptLine[]>(`/live-sessions/${sessionId}/transcript-lines`); }
 export async function postTranscriptLine(sessionId: string, line: { line_id: string; speaker_external_participant_id: string; occurred_at: string; text: string; source: string }): Promise<TranscriptLine> { return request<TranscriptLine>(`/live-sessions/${sessionId}/transcript-lines`, { method: "POST", body: JSON.stringify(line) }, true); }
 export async function scopeItems(sessionId: string): Promise<ScopeItem[]> { return request<ScopeItem[]>(`/live-sessions/${sessionId}/scope-items`); }
-export async function createScopeItem(sessionId: string, item: { kind: ScopeItem["kind"]; title: string; body: string; evidence_line_ids?: string[] }): Promise<ScopeItem> { return request<ScopeItem>(`/live-sessions/${sessionId}/scope-items`, { method: "POST", body: JSON.stringify(item) }, true); }
+export async function createScopeItem(sessionId: string, item: { kind: ScopeItem["kind"]; title: string; body: string; evidence_line_ids?: string[]; configuration?: Record<string, unknown> }): Promise<ScopeItem> { return request<ScopeItem>(`/live-sessions/${sessionId}/scope-items`, { method: "POST", body: JSON.stringify(item) }, true); }
 export async function lockScopeItem(itemId: string): Promise<ScopeItem> { return request<ScopeItem>(`/scope-items/${itemId}/lock`, { method: "POST" }, true); }
 export async function rejectScopeItem(itemId: string): Promise<ScopeItem> { return request<ScopeItem>(`/scope-items/${itemId}/reject`, { method: "POST" }, true); }
 export async function reproposeScopeItem(itemId: string): Promise<ScopeItem> { return request<ScopeItem>(`/scope-items/${itemId}/re-propose`, { method: "POST" }, true); }
 export async function updateScopeItem(itemId: string, update: { kind?: ScopeItem["kind"]; title?: string; body?: string; configuration?: Record<string, unknown> }): Promise<ScopeItem> { return request<ScopeItem>(`/scope-items/${itemId}`, { method: "PATCH", body: JSON.stringify(update) }, true); }
 export async function updateScopeConfiguration(itemId: string, configuration: Record<string, unknown>): Promise<ScopeItem> { return request<ScopeItem>(`/scope-items/${itemId}`, { method: "PATCH", body: JSON.stringify({ configuration }) }, true); }
-export async function extractScope(sessionId: string): Promise<{ run_id: string; status: string; items: string[]; withdrawn: string[]; questions: string[] }> { return request(`/live-sessions/${sessionId}/scope-extraction`, { method: "POST" }, true); }
+export async function extractScope(sessionId: string): Promise<ScopeExtractionResult> { return request(`/live-sessions/${sessionId}/scope-extraction`, { method: "POST" }, true); }
 export async function artifacts(sessionId: string): Promise<Artifact[]> { return request<Artifact[]>(`/live-sessions/${sessionId}/artifacts`); }
 export async function artifactDetail(artifactId: string): Promise<Artifact> { return request<Artifact>(`/artifacts/${artifactId}`); }
 export async function approveArtifact(artifactId: string): Promise<Artifact> { return request<Artifact>(`/artifacts/${artifactId}/approve`, { method: "POST" }, true); }
@@ -93,6 +94,10 @@ export async function retryAnalysisRun(runId: string): Promise<AnalysisRun> { re
 export async function automationExport(artifactId: string): Promise<{ artifact_id: string; platform: string; status: string; synthetic: boolean; workflow: Record<string, unknown> }> { return request(`/artifacts/${artifactId}/automation-export`); }
 export async function executeAutomation(artifactId: string, lead: Record<string, unknown>): Promise<Record<string, unknown>> { return request(`/artifacts/${artifactId}/automation-executions`, { method: "POST", body: JSON.stringify({ lead }) }, true); }
 export async function createAutomationBuild(sessionId: string, scopeItemIds: string[]): Promise<AutomationBuild> { return request<AutomationBuild>(`/live-sessions/${sessionId}/automation-builds`, { method: "POST", body: JSON.stringify({ scope_item_ids: scopeItemIds }) }, true); }
+export type CompiledSpecElement = { source_scope_item_ids: string[]; evidence_line_ids: string[]; [key: string]: unknown };
+export type CompiledSpec = { name?: string; trigger: CompiledSpecElement[]; conditions: CompiledSpecElement[]; actions: CompiledSpecElement[]; fields: CompiledSpecElement[]; unmapped: (CompiledSpecElement & { title: string | null; reason: string })[]; [key: string]: unknown };
+export type CompiledSpecPreview = { approved_count: number; needs_evidence_count: number; scope_item_ids: string[]; specification: CompiledSpec | null; missing: string[]; unmapped: CompiledSpec["unmapped"]; ready: boolean };
+export async function compiledSpec(sessionId: string): Promise<CompiledSpecPreview> { return request<CompiledSpecPreview>(`/live-sessions/${sessionId}/compiled-spec`); }
 export async function automationBuild(buildId: string): Promise<AutomationBuild> { return request<AutomationBuild>(`/automation-builds/${buildId}`); }
 export async function automationPreviewRuns(buildId: string): Promise<AutomationPreviewRun[]> { return request<AutomationPreviewRun[]>(`/automation-builds/${buildId}/previews`); }
 export async function createAutomationPreview(buildId: string, lead: Record<string, unknown>): Promise<AutomationPreviewRun> { return request<AutomationPreviewRun>(`/automation-builds/${buildId}/previews`, { method: "POST", body: JSON.stringify({ lead }) }, true); }

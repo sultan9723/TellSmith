@@ -79,6 +79,7 @@ test("configured voice agent dispatch and proposal become visible", async ({ bro
   await page.getByRole("button", { name: "Enable voice AI", exact: true }).click();
   await expect(page.getByTestId("ai-state")).toHaveText(/connecting|listening|thinking|speaking/,{ timeout: 30000 });
   await expect(page.getByText(proposalTitle, { exact: false })).toBeVisible({ timeout: 120000 });
-  await expect(page.getByText(/requirement:.*proposed/i)).toBeVisible();
+  await page.getByRole("tab", { name: /Approved/ }).click();
+  await expect(page.getByText(/Waiting for approval/)).toBeVisible();
   await context.close();
 });
