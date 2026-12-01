@@ -1,0 +1,12 @@
+livekit-agents>=1.6,<2
+livekit-plugins-deepgram>=1.6,<2
+livekit-plugins-openai>=1.6,<2
+livekit-plugins-cartesia>=1.6,<2
+livekit-plugins-silero>=1.6,<2
+httpx>=0.28,<1
+python-dotenv>=1,<2
+fastapi>=0.115,<1
+uvicorn>=0.34,<1
+python-multipart>=0.0.20,<1
+faster-whisper>=1.1,<2
+piper-tts>=1.2,<2

@@ -1,0 +1,10 @@
+[
+  {"line_id":"lead-priority-demo-01","speaker":"client","text":"Synthetic demo: capture inbound lead name, email, region, and priority for the Customer Support Portal."},
+  {"line_id":"lead-priority-demo-02","speaker":"engineer","text":"I propose a lead-validation and routing solution using an inbound POST webhook and the isolated mock CRM."},
+  {"line_id":"lead-priority-demo-03","speaker":"engineer","text":"Require non-empty name, email, region, and priority fields and reject missing fields before any CRM request."},
+  {"line_id":"lead-priority-demo-04","speaker":"engineer","text":"Route NA leads to north-america and reject unsupported regions before any CRM request."},
+  {"line_id":"lead-priority-demo-05","speaker":"engineer","text":"POST the validated lead to the mock CRM endpoint http://mock-crm:8080/v1/updates."},
+  {"line_id":"lead-priority-demo-06","speaker":"engineer","text":"Map incoming name to CRM name, email to CRM email, region to CRM region, and priority to CRM priority."},
+  {"line_id":"lead-priority-demo-07","speaker":"engineer","text":"Accept only HTTP 202 with a non-empty receipt_id from the mock CRM and record that receipt."},
+  {"line_id":"lead-priority-demo-08","speaker":"client","text":"A downstream HTTP 503 must produce an observable failure and must never be reported as success; do not contact real customers."}
+]

@@ -1,0 +1,72 @@
+name: tellsmith-agent
+services:
+  ollama:
+    image: ollama/ollama:latest
+    restart: unless-stopped
+    volumes:
+      - ollama_models:/root/.ollama
+    # Ollama is reachable only by Compose services, not the host LAN.
+    command: ["serve"]
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+    deploy:
+      resources:
+        limits:
+          memory: 2G
+  voice-agent:
+    build:
+      context: ../services/agent
+    restart: unless-stopped
+    env_file:
+      - path: ../services/agent/.env
+        required: false
+    environment:
+      # Docker Desktop resolves host.docker.internal to the host API/LiveKit.
+      TELLSMITH_API_URL: ${TELLSMITH_API_URL:-http://host.docker.internal:8001}
+      LIVEKIT_URL: ${LIVEKIT_URL:-ws://host.docker.internal:7880}
+      AI_PROVIDER_MODE: ${AI_PROVIDER_MODE:-local}
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://ollama:11434}
+      LOCAL_VOICE_URL: ${LOCAL_VOICE_URL:-http://local-inference:8787}
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-llama3.2:1b}
+      FASTER_WHISPER_MODEL: ${FASTER_WHISPER_MODEL:-tiny.en}
+      PIPER_MODEL: ${PIPER_MODEL:-/models/en_US-lessac-medium.onnx}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      ollama:
+        condition: service_healthy
+      local-inference:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+  local-inference:
+    build:
+      context: ../services/agent
+    command: ["python", "local_inference.py"]
+    env_file:
+      - path: ../services/agent/.env
+        required: false
+    environment:
+      FASTER_WHISPER_MODEL: ${FASTER_WHISPER_MODEL:-tiny.en}
+      PIPER_MODEL: ${PIPER_MODEL:-/models/en_US-lessac-medium.onnx}
+    volumes:
+      - ../services/agent/models:/models
+    expose:
+      - "8787"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8787/health', timeout=2)"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+    deploy:
+      resources:
+        limits:
+          memory: 1536M
+
+volumes:
+  ollama_models:

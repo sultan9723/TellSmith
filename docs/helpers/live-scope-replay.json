@@ -1,0 +1,41 @@
+[
+  {
+    "line_id": "paced-scope-01",
+    "speaker": "client",
+    "text": "Urgent support requests are getting lost before anyone can respond.",
+    "revisions": []
+  },
+  {
+    "line_id": "paced-scope-02",
+    "speaker": "engineer",
+    "text": "We should create a durable queue for urgent support requests.",
+    "revisions": [
+      "We should create a queue for urgent support requests.",
+      "We should create a durable queue for urgent support requests."
+    ]
+  },
+  {
+    "line_id": "paced-scope-03",
+    "speaker": "engineer",
+    "text": "Send urgent alerts to Slack.",
+    "revisions": []
+  },
+  {
+    "line_id": "paced-scope-04",
+    "speaker": "client",
+    "text": "Skip Slack, email her instead.",
+    "revisions": []
+  },
+  {
+    "line_id": "paced-scope-05",
+    "speaker": "engineer",
+    "text": "Send urgent email alerts instead.",
+    "revisions": []
+  },
+  {
+    "line_id": "paced-scope-06",
+    "speaker": "client",
+    "text": "It is unresolved whether email goes to one person or a group.",
+    "revisions": []
+  }
+]
