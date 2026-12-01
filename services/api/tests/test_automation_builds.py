@@ -33,7 +33,7 @@ def config():
 
 
 def test_bound_engineer_build_requires_locked_selection_and_deduplicates(monkeypatch):
-    monkeypatch.setattr("app.live_routes.get_settings", lambda: Settings(livekit_url="http://livekit", livekit_api_key="key", livekit_api_secret="secret"))
+    monkeypatch.setattr("app.live_routes.get_settings", lambda: Settings(livekit_url="http://livekit", livekit_api_key="test-livekit-key", livekit_api_secret="test-only-livekit-secret-1234567890"))
     with TestClient(app) as client:
         headers, session = account(client, "build")
         item = client.post(f"/api/v1/live-sessions/{session['id']}/scope-items", headers=headers, json={"title": "Lead routing", "body": "Route NA leads.", "configuration": config()}).json()

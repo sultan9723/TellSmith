@@ -1,5 +1,6 @@
 from fastapi import FastAPI, Response, status
 from fastapi.middleware.cors import CORSMiddleware
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -13,6 +14,12 @@ from app.build_routes import router as build_router
 
 settings = get_settings()
 app = FastAPI(title="TellSmith API", version="0.2.0")
+# Enforce the configured Host allowlist.  TestClient uses ``testserver``;
+# permit it only for non-production local/test runs, never in production.
+trusted_hosts = settings.allowed_hosts.copy()
+if settings.app_env != "production":
+    trusted_hosts.append("testserver")
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=trusted_hosts)
 app.add_middleware(CORSMiddleware, allow_origins=settings.allowed_origins, allow_credentials=True,
                    allow_methods=["GET", "POST", "PATCH", "DELETE"],
                    allow_headers=["Content-Type", "X-CSRF-Token", "X-LiveKit-Device-ID", "Idempotency-Key"])
