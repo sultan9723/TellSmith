@@ -1,4 +1,5 @@
 import uuid
+import difflib
 import hashlib
 import json
 import re
@@ -239,8 +240,12 @@ def _scope_evidence(db: Db, session: LiveSession, line_ids: list[str]) -> list[d
     found = {row.line_id: row for row in rows}
     if len(found) != len(set(line_ids)):
         raise HTTPException(status_code=422, detail="Evidence references an unknown transcript line")
-    return [{"line_id": row.line_id, "speaker_participant_id": str(row.speaker_participant_id),
-             "speaker_id": row.speaker_identity, "timestamp": row.occurred_at.isoformat(), "excerpt": row.text}
+    # Same shape as the extraction path's _evidence_entry, so the UI renders either
+    # provenance identically. A manual citation quotes a whole line, so char_offset is 0.
+    return [{"line_id": row.line_id, "line_ids": [row.line_id],
+             "speaker_participant_id": str(row.speaker_participant_id) if row.speaker_participant_id else None,
+             "speaker_id": row.speaker_identity, "timestamp": row.occurred_at.isoformat(),
+             "excerpt": row.text, "char_offset": 0}
             for line_id in line_ids for row in [found[line_id]]]
 
 
@@ -253,10 +258,47 @@ def list_scope_items(session_id: uuid.UUID, context: CurrentSession, db: Db):
 
 _SPEAKER_PREFIX = re.compile(r"^\[[^\]]{1,128}\]\s*")
 EVIDENCE_MAX_SPAN = 3
+# Normalised-title similarity above which two scope items are treated as the same
+# requirement reworded. Tuned to collapse rewordings without merging distinct items.
+DUPLICATE_TITLE_RATIO = 0.90
 
 
 def _normalize_space(value: str | None) -> str:
     return re.sub(r"\s+", " ", value or "").strip()
+
+
+def _dedupe_title(value: str | None) -> str:
+    """Reduce a title to the form used for near-duplicate comparison."""
+    return re.sub(r"[^a-z0-9 ]+", "", _normalize_space(value).casefold()).strip()
+
+
+def _similar_existing(title: str, candidates: list[ScopeItem]) -> ScopeItem | None:
+    """Find an item that already says what this title says.
+
+    The exact dedupe_key hash only catches an identical title over identical
+    evidence. Extraction re-run over a growing transcript restates the same
+    requirement in slightly different words, which that hash misses, so compare
+    normalised titles for near-equality as well. Deliberately not semantic: this
+    collapses rewordings, not distinct requirements that happen to read alike.
+    """
+    target = _dedupe_title(title)
+    if not target:
+        return None
+    target_numbers = re.findall(r"\d+", target)
+    for existing in candidates:
+        other = _dedupe_title(existing.title)
+        if not other:
+            continue
+        if other == target:
+            return existing
+        # Enumerated requirements ("queue evidence 1" and "queue evidence 2") differ
+        # by one character out of sixteen, so a ratio comparison alone calls them the
+        # same item. They are not. Differing numbers defeat the similarity match.
+        if re.findall(r"\d+", other) != target_numbers:
+            continue
+        if difflib.SequenceMatcher(None, target, other).ratio() >= DUPLICATE_TITLE_RATIO:
+            return existing
+    return None
 
 
 def _evidence_entry(group: list[TranscriptLine], haystack: str, position: int, length: int) -> dict:
@@ -415,10 +457,20 @@ def _withdrawals(lines: list[TranscriptLine], items: list[ScopeItem]) -> list[Sc
     return changed
 
 
+def _skip_duplicate(db: Db, session: LiveSession, actor_id: uuid.UUID, title: str, existing: ScopeItem, reason: str) -> None:
+    """Record that an extracted item was skipped as a duplicate."""
+    event(db, session, actor_id, "scope.item.duplicate_skipped",
+          {"title": _normalize_space(title)[:200], "reason": reason, "existing_item_id": str(existing.id)})
+
+
 def _materialize_scope_result(db: Session, session: LiveSession, run: TextAnalysisRun, lines: list[TranscriptLine], actor_id: uuid.UUID) -> tuple[list[ScopeItem], list[ScopeItem]]:
     current = db.scalars(select(ScopeItem).where(ScopeItem.live_session_id == session.id)).all()
     withdrawn = _withdrawals(lines, current)
     created: list[ScopeItem] = []
+    # Compared against for near-duplicate titles, and grown as this run creates
+    # items so two rewordings inside one batch collapse too. Rejected items are
+    # excluded: re-proposing something the engineer rejected is not a duplicate.
+    comparable: list[ScopeItem] = [row for row in current if row.status != "rejected"]
     result = run.result or {}
     for collection_name in ("requirements", "decisions"):
         for source_item in result.get(collection_name, []):
@@ -433,29 +485,44 @@ def _materialize_scope_result(db: Session, session: LiveSession, run: TextAnalys
             status = "needs_evidence" if unresolved else "proposed"
             identity = "|".join(x["line_id"] for x in evidence) or _normalize_space(source_item.get("statement", ""))
             dedupe = "extract:" + hashlib.sha256((source_item.get("title", "") + "|" + identity).encode()).hexdigest()
-            if db.scalar(select(ScopeItem).where(ScopeItem.live_session_id == session.id, ScopeItem.dedupe_key == dedupe)):
+            title = source_item["title"]
+            exact = db.scalar(select(ScopeItem).where(ScopeItem.live_session_id == session.id, ScopeItem.dedupe_key == dedupe))
+            twin = exact or _similar_existing(title, comparable)
+            if twin is not None:
+                # A skipped duplicate is recorded, never dropped silently: an item that
+                # vanishes without a trace is indistinguishable from one that was lost.
+                _skip_duplicate(db, session, actor_id, title, twin, "dedupe_key" if exact else "similar_title")
                 continue
             configuration = dict(source_item.get("configuration", {}) or {})
             if unresolved:
                 configuration["unresolved_evidence"] = unresolved
+            kind = "problem" if collection_name == "requirements" and source_item.get("item_kind") == "problem" else "proposal"
             item = ScopeItem(id=uuid.uuid4(), organization_id=session.organization_id, project_id=session.project_id, live_session_id=session.id,
-                             kind="proposal", title=source_item["title"], body=source_item["statement"], status=status, dedupe_key=dedupe,
+                             kind=kind, title=title, body=source_item["statement"], status=status, dedupe_key=dedupe,
                              evidence=evidence, configuration=configuration, created_by_user_id=actor_id)
             db.add(item)
             created.append(item)
+            comparable.append(item)
     automation_item = _automation_scope_item(db, result, lines, session, actor_id)
     if automation_item is not None:
         db.add(automation_item)
         created.append(automation_item)
     for question in result.get("clarification_questions", []):
         dedupe = "question:" + hashlib.sha256(question.encode()).hexdigest()
-        if db.scalar(select(ScopeItem).where(ScopeItem.live_session_id == session.id, ScopeItem.dedupe_key == dedupe)):
+        title = _question_title(question)
+        exact = db.scalar(select(ScopeItem).where(ScopeItem.live_session_id == session.id, ScopeItem.dedupe_key == dedupe))
+        # Questions are where the near-duplicates were actually observed: the hash is
+        # over the exact question text, so one reworded question became a second item.
+        twin = exact or _similar_existing(title, comparable)
+        if twin is not None:
+            _skip_duplicate(db, session, actor_id, title, twin, "dedupe_key" if exact else "similar_title")
             continue
         item = ScopeItem(id=uuid.uuid4(), organization_id=session.organization_id, project_id=session.project_id, live_session_id=session.id,
-                         kind="question", title=_question_title(question), body=question, status="proposed", dedupe_key=dedupe,
+                         kind="question", title=title, body=question, status="proposed", dedupe_key=dedupe,
                          evidence=[], created_by_user_id=actor_id)
         db.add(item)
         created.append(item)
+        comparable.append(item)
     for item in withdrawn:
         event(db, session, actor_id, "scope.item.withdrawn", {"item_id": str(item.id)})
     for item in created:

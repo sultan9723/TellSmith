@@ -166,6 +166,26 @@ ScopeItemKind = Literal["problem", "proposal", "question"]
 ScopeItemStatus = Literal["proposed", "locked", "rejected", "needs_evidence"]
 
 
+class ScopeEvidenceOutput(BaseModel):
+    """The provenance of one cited span, as the workspace needs to render it.
+
+    Typed so a regression cannot quietly drop the quote, speaker or timestamp the
+    product's evidence claim depends on. ``extra="allow"`` keeps rows written by
+    earlier versions serialisable, and the span fields stay optional because a
+    manually cited line carries no resolved offset.
+    """
+    model_config = ConfigDict(extra="allow")
+    excerpt: str
+    line_id: str
+    timestamp: datetime
+    speaker_id: str | None = None
+    # Kept as a string, not a UUID: rows written before the shape fix stored the
+    # literal "None" here, and a stricter type would fail to serialise them.
+    speaker_participant_id: str | None = None
+    line_ids: list[str] = Field(default_factory=list)
+    char_offset: int | None = None
+
+
 class ScopeItemInput(BaseModel):
     kind: ScopeItemKind = "proposal"
     title: str = Field(min_length=2, max_length=200)
@@ -193,7 +213,7 @@ class ScopeItemOutput(BaseModel):
     title: str
     body: str
     status: ScopeItemStatus
-    evidence: list[dict[str, Any]]
+    evidence: list[ScopeEvidenceOutput]
     configuration: dict[str, Any]
     supersedes_item_id: uuid.UUID | None
     rejection_reason: str | None
