@@ -465,6 +465,15 @@ def _materialize_scope_result(db: Session, session: LiveSession, run: TextAnalys
                 continue
             evidence, unresolved = _resolve_evidence(source_item, lines)
             if run.prompt_version == "scope-extraction-v2":
+                evidence = []
+                unresolved = []
+                for entry in source_item.get("evidence", []):
+                    quote = _SPEAKER_PREFIX.sub("", entry.get("excerpt", ""))
+                    line = next((row for row in lines if quote and quote in row.text), None)
+                    if line is None:
+                        unresolved.append("unresolved verbatim evidence")
+                    else:
+                        evidence.append(_evidence_entry([line], line.text, line.text.index(quote), len(quote)))
                 component = source_item.get("automation_component")
                 if collection_name != "requirements" or component not in {"trigger", "condition", "action", "field_mapping"} or not evidence or unresolved:
                     _record_scope_rejection(db, session, run, actor_id, f"{collection_name}:{source_index}", "unsupported_automation_requirement")

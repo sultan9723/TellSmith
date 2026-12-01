@@ -63,6 +63,13 @@ def test_requirement_without_automation_mapping_is_rejected_with_event():
     assert rejected[0].payload["reason"] == "unsupported_automation_requirement"
 
 
+def test_requirement_rejects_nonverbatim_evidence():
+    items, rejected, _ = materialize({"source": "Route NA leads.", "requirements": [
+        {"title": "Routing", "statement": "route NA leads.", "automation_component": "condition"}], "questions": []})
+    assert not items
+    assert rejected[0].payload["reason"] == "unsupported_automation_requirement"
+
+
 def test_generic_question_rejected_even_with_valid_quote():
     items, rejected, _ = materialize({"source": "big accounts", "requirements": [],
         "questions": ['For "big accounts", what specific requirements are being discussed?']})

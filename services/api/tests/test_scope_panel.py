@@ -220,7 +220,7 @@ def test_automatic_extraction_follow_up_merges_lines_arriving_during_run(monkeyp
             evidence = "Support requests are urgent."
         else:
             evidence = "The queue must retain urgent requests."
-        return {"requirements": [{"title": f"Queue evidence {len(calls)}", "statement": evidence,
+        return {"requirements": [{"title": f"Queue evidence {len(calls)}", "statement": evidence, "automation_component": "action",
                                    "evidence": [{"excerpt": evidence}]}],
                 "decisions": [], "clarification_questions": [], "automation_spec": None}
 
