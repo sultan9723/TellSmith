@@ -106,7 +106,7 @@ def enqueue_scope_work(db: Session, session_id: uuid.UUID | None = None, actor_i
             run = TextAnalysisRun(id=uuid.uuid4(), organization_id=session.organization_id, project_id=session.project_id,
                 live_session_id=session.id, requested_by_user_id=actor, idempotency_key=key,
                 request_hash=payload_hash(source_payload), request_payload=source_payload,
-                provider="groq", model=settings.groq_model, prompt_version="scope-extraction-v1",
+                provider="groq", model=settings.groq_model, prompt_version="scope-extraction-v2",
                 schema_version="scope-extraction-v1", run_kind="scope", status="queued", max_attempts=MAX_ATTEMPTS,
                 attempts=0, updated_at=utcnow())
             db.add(run)
@@ -496,7 +496,8 @@ async def process_run(run_id: uuid.UUID, owner: str | None = None, analyzer=None
     try:
         if run.deadline_at and utcnow() >= run.deadline_at:
             raise HTTPException(status_code=504, detail="Text analysis deadline exceeded")
-        result = await analyzer(get_settings(), TextAnalysisInput.model_validate(run.request_payload))
+        data = TextAnalysisInput.model_validate({**run.request_payload, "scope_extraction": run.run_kind == "scope"})
+        result = await analyzer(get_settings(), data)
         result_payload = result.model_dump(mode="json") if hasattr(result, "model_dump") else result
         try:
             now = utcnow()

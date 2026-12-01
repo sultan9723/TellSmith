@@ -15,6 +15,19 @@ from app.config import Settings
 
 PROMPT_VERSION = "text-analysis-v3"
 SCHEMA_VERSION = "text-analysis-v2"
+SCOPE_PROMPT_VERSION = "scope-extraction-v2"
+SCOPE_PROMPT = (
+    "Extract buildable automation scope only: a trigger, condition, action, or field/data mapping. "
+    "Each requirement must set automation_component to trigger, condition, action, or field_mapping "
+    "and cite an exact source segment that states that behavior. Coaching, advice, meeting goals, "
+    "and discussion about gathering requirements are not automation requirements. "
+    "If nothing buildable is stated, return empty requirements, decisions, and clarification_questions "
+    "and null automation_spec. Never invent generic questions about the transcript, capturing "
+    "requirements, or missing triggers/fields. At most three clarification questions are allowed, "
+    "only for a specific ambiguous automation quote. Each question must include that verbatim quote "
+    "in double quotes and ask a concrete clarification, for example: You said \"big accounts\" — "
+    "what company size counts? Do not manufacture ambiguity."
+)
 
 
 class SourceEvidence(BaseModel):
@@ -25,6 +38,7 @@ class SourceEvidence(BaseModel):
 
 
 class ExtractedRequirement(BaseModel):
+    automation_component: Literal["trigger", "condition", "action", "field_mapping"] | None = None
     title: str = Field(min_length=2, max_length=200)
     statement: str = Field(min_length=2, max_length=2000)
     suggested_acceptance_criteria: list[str] = Field(default_factory=list, max_length=10)
@@ -57,6 +71,8 @@ class AutomationSpec(BaseModel):
 
 
 class TextAnalysisInput(BaseModel):
+    # Execution context set by the worker, excluded from persisted request hashes.
+    scope_extraction: bool = Field(default=False, exclude=True)
     source_text: str = Field(min_length=1, max_length=20000)
     source_id: str | None = Field(default=None, min_length=1, max_length=128)
 
@@ -293,7 +309,7 @@ def _normalize_semantics(result: TextAnalysisOutput) -> TextAnalysisOutput:
     })
 
 
-async def _request_completion(settings: Settings, source_text: str, source_id: str | None) -> dict[str, Any]:
+async def _request_completion(settings: Settings, source_text: str, source_id: str | None, scope_extraction: bool = False) -> dict[str, Any]:
     if not settings.groq_api_key:
         raise HTTPException(status_code=503, detail="Groq text analysis is not configured")
     segments = _source_segments(source_text)
@@ -317,8 +333,15 @@ async def _request_completion(settings: Settings, source_text: str, source_id: s
         },
     }
     catalogue = "\n".join(f"{segment_id}: {excerpt}" for segment_id, excerpt in segments.items())
+    schema = copy.deepcopy(GROQ_RESPONSE_SCHEMA)
+    if scope_extraction:
+        requirement_schema = schema["properties"]["requirements"]["items"]
+        requirement_schema["required"].append("automation_component")
+        requirement_schema["properties"]["automation_component"] = {"type": "string", "enum": ["trigger", "condition", "action", "field_mapping"]}
+        shape["requirements"][0]["automation_component"] = "trigger|condition|action|field_mapping"
     prompt = (
-        f"Prompt version: {PROMPT_VERSION}\n" + SYSTEM_PROMPT +
+        f"Prompt version: {SCOPE_PROMPT_VERSION if scope_extraction else PROMPT_VERSION}\n" + SYSTEM_PROMPT +
+        ("\nScope-specific rules override general extraction guidance: " + SCOPE_PROMPT if scope_extraction else "") +
         "\nReturn this JSON shape exactly:\n" + json.dumps(shape) +
         "\nSource segment catalogue (the only valid evidence references):\n" + catalogue
     )
@@ -330,7 +353,7 @@ async def _request_completion(settings: Settings, source_text: str, source_id: s
         "temperature": 0.1,
         "reasoning_effort": "low",
         "max_completion_tokens": 6000,
-        "response_format": {"type": "json_schema", "json_schema": {"name": "tellsmith_text_analysis", "strict": True, "schema": GROQ_RESPONSE_SCHEMA}},
+        "response_format": {"type": "json_schema", "json_schema": {"name": "tellsmith_text_analysis", "strict": True, "schema": schema}},
         "messages": [
             {"role": "system", "content": prompt},
             {"role": "user", "content": f"Source ID: {source_id or '(none)'}\n<source>\n{source_text}\n</source>\n<segment_catalogue>\n{catalogue}\n</segment_catalogue>"},
@@ -384,7 +407,7 @@ async def _request_completion(settings: Settings, source_text: str, source_id: s
 
 
 async def analyze_text(settings: Settings, data: TextAnalysisInput) -> TextAnalysisOutput:
-    raw = await _request_completion(settings, data.source_text, data.source_id)
+    raw = await _request_completion(settings, data.source_text, data.source_id, True) if data.scope_extraction else await _request_completion(settings, data.source_text, data.source_id)
     raw = _resolve_evidence_references(raw, data.source_text, data.source_id)
     try:
         result = TextAnalysisOutput.model_validate(raw)

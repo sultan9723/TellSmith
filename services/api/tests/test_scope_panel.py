@@ -122,9 +122,9 @@ def test_incremental_scope_extraction_uses_exact_stored_evidence(monkeypatch):
         run = db.get(__import__("app.models", fromlist=["TextAnalysisRun"]).TextAnalysisRun, run_id)
         run.status = "succeeded"
         run.attempts = 1
-        run.result = {"clarification_needed": True, "clarification_questions": ["Which channel should receive alerts?"],
+        run.result = {"clarification_needed": True, "clarification_questions": ['You said "urgent" — what response time counts as urgent?'],
                       "requirements": [{"title": "Urgent queue", "statement": "Create a queue for urgent support requests.",
-                                        "evidence": [{"excerpt": "Support requests are urgent."}]}], "decisions": [], "automation_spec": None}
+                                        "automation_component": "action", "evidence": [{"excerpt": "We need a queue for them."}]}], "decisions": [], "automation_spec": None}
         db.commit()
 
     monkeypatch.setattr("app.live_routes.process_run", fake_process)
@@ -138,7 +138,7 @@ def test_incremental_scope_extraction_uses_exact_stored_evidence(monkeypatch):
             assert response.status_code == 201
         result = client.post(f"/api/v1/live-sessions/{session['id']}/scope-extraction", headers=headers)
         assert result.status_code == 200, result.text
-        assert result.json()["questions"] == ["Which channel should receive alerts?"]
+        assert result.json()["questions"] == ['You said "urgent" — what response time counts as urgent?']
         items = client.get(f"/api/v1/live-sessions/{session['id']}/scope-items").json()
         assert any(item["body"] == "Create a queue for urgent support requests." for item in items)
         assert any(item["kind"] == "question" for item in items)

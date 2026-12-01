@@ -17,7 +17,7 @@ from app.media import call_media, participant_token
 from app.transcription import TOKEN_TTL_SECONDS, TranscriptionUnavailable, mint_deepgram_token
 from app.models import AgentRun, DevelopmentTask, LiveSession, LiveSessionEvent, LiveSessionParticipant, Project, ProjectArtifact, ScopeExtractionState, ScopeItem, TranscriptLine, TextAnalysisRun
 from app.schemas import AcceptanceCriteriaInput, ArtifactInput, ArtifactOutput, DevelopmentTaskOutput, EngineerBindingInput, LiveSessionJoinOutput, LiveSessionOutput, ScopeItemInput, ScopeItemOutput, ScopeItemUpdateInput, TranscriptLineInput, TranscriptLineOutput
-from app.text_analysis import AutomationSpec, PROMPT_VERSION, SCHEMA_VERSION, TextAnalysisInput, analyze_text
+from app.text_analysis import AutomationSpec, SCHEMA_VERSION, TextAnalysisInput, analyze_text
 from app.analysis_worker import MAX_ATTEMPTS, enqueue_scope_work, payload_hash, process_run
 
 router = APIRouter(prefix="/api/v1", tags=["live-workspace"])
@@ -330,6 +330,45 @@ def _question_title(question: str) -> str:
     return head or "Open question"
 
 
+def _question_evidence(question: str, lines: list[TranscriptLine]) -> tuple[list[dict], str | None]:
+    # Inspect the question outside its quotation: a customer's quoted use of
+    # "requirements" must not itself make a concrete question generic.
+    quotes = re.findall(r'["“]([^"”]+)["”]|\x27([^\x27]+)\x27', question)
+    outside = re.sub(r'["“][^"”]+["”]|\x27[^\x27]+\x27', "", question).lower()
+    generic = (
+        r"\b(?:what|which)\s+(?:specific\s+)?requirements\b",
+        r"\b(?:captur\w*|gather\w*|extract\w*|discuss\w*)\b.*\brequirements\b",
+        r"\brequirements\b.*\b(?:discuss\w*|captur\w*|gather\w*)\b",
+        r"\b(?:any|what)\s+(?:required\s+)?(?:fields|triggers)\b",
+        r"\b(?:what|which)\b.*\btranscript\b",
+    )
+    if any(re.search(pattern, outside) for pattern in generic):
+        return [], "generic_meta_question"
+    evidence = []
+    for pair in quotes:
+        quote = pair[0] or pair[1]
+        # Questions require an exact stored quote, not a case/space approximation.
+        for line in lines:
+            if quote and quote in line.text:
+                evidence.append(_evidence_entry([line], line.text, line.text.index(quote), len(quote)))
+                break
+        else:
+            return [], "unresolved_question_evidence"
+    return (evidence, None) if evidence else ([], "missing_question_evidence")
+
+
+def _record_scope_rejection(db: Session, session: LiveSession, run: TextAnalysisRun,
+                            actor_id: uuid.UUID, index: str, reason: str) -> None:
+    # No source text in the event. Replay of a materialized run must not duplicate it.
+    marker = {"run_id": str(run.id), "candidate": index, "reason": reason}
+    existing = db.scalars(select(LiveSessionEvent).where(
+        LiveSessionEvent.live_session_id == session.id,
+        LiveSessionEvent.event_type == "scope.extraction.rejected",
+    )).all()
+    if not any(row.payload == marker for row in existing):
+        event(db, session, actor_id, "scope.extraction.rejected", marker)
+
+
 def _automation_scope_item(db: Db, result: dict, lines: list[TranscriptLine], session: LiveSession, actor_id: uuid.UUID) -> ScopeItem | None:
     """Turn a validated provider automation_spec into one proposed scope item.
 
@@ -421,10 +460,15 @@ def _materialize_scope_result(db: Session, session: LiveSession, run: TextAnalys
     created: list[ScopeItem] = []
     result = run.result or {}
     for collection_name in ("requirements", "decisions"):
-        for source_item in result.get(collection_name, []):
+        for source_index, source_item in enumerate(result.get(collection_name, [])):
             if collection_name == "decisions" and source_item.get("kind") == "exclusion":
                 continue
             evidence, unresolved = _resolve_evidence(source_item, lines)
+            if run.prompt_version == "scope-extraction-v2":
+                component = source_item.get("automation_component")
+                if collection_name != "requirements" or component not in {"trigger", "condition", "action", "field_mapping"} or not evidence or unresolved:
+                    _record_scope_rejection(db, session, run, actor_id, f"{collection_name}:{source_index}", "unsupported_automation_requirement")
+                    continue
             if not evidence:
                 unresolved = unresolved or ["the provider returned no evidence for this item"]
             # A requirement whose quotes cannot be located is kept and flagged, never
@@ -436,6 +480,8 @@ def _materialize_scope_result(db: Session, session: LiveSession, run: TextAnalys
             if db.scalar(select(ScopeItem).where(ScopeItem.live_session_id == session.id, ScopeItem.dedupe_key == dedupe)):
                 continue
             configuration = dict(source_item.get("configuration", {}) or {})
+            if source_item.get("automation_component"):
+                configuration["automation_component"] = source_item["automation_component"]
             if unresolved:
                 configuration["unresolved_evidence"] = unresolved
             item = ScopeItem(id=uuid.uuid4(), organization_id=session.organization_id, project_id=session.project_id, live_session_id=session.id,
@@ -447,13 +493,21 @@ def _materialize_scope_result(db: Session, session: LiveSession, run: TextAnalys
     if automation_item is not None:
         db.add(automation_item)
         created.append(automation_item)
-    for question in result.get("clarification_questions", []):
+    question_count = 0
+    for question_index, question in enumerate(result.get("clarification_questions", [])):
+        evidence, rejection = _question_evidence(question, lines)
+        if not rejection and question_count >= 3:
+            rejection = "question_limit"
+        if rejection:
+            _record_scope_rejection(db, session, run, actor_id, f"question:{question_index}", rejection)
+            continue
+        question_count += 1
         dedupe = "question:" + hashlib.sha256(question.encode()).hexdigest()
         if db.scalar(select(ScopeItem).where(ScopeItem.live_session_id == session.id, ScopeItem.dedupe_key == dedupe)):
             continue
         item = ScopeItem(id=uuid.uuid4(), organization_id=session.organization_id, project_id=session.project_id, live_session_id=session.id,
                          kind="question", title=_question_title(question), body=question, status="proposed", dedupe_key=dedupe,
-                         evidence=[], created_by_user_id=actor_id)
+                         evidence=evidence, created_by_user_id=actor_id)
         db.add(item)
         created.append(item)
     for item in withdrawn:
@@ -494,7 +548,7 @@ async def extract_scope(session_id: uuid.UUID, context: CsrfProtectedSession, db
         run = TextAnalysisRun(id=uuid.uuid4(), organization_id=session.organization_id, project_id=session.project_id,
             live_session_id=session.id, requested_by_user_id=context.user.id, idempotency_key=key, request_hash=digest,
             request_payload=request_payload, provider="groq", model=settings.groq_model,
-            prompt_version=PROMPT_VERSION, schema_version=SCHEMA_VERSION, run_kind="scope", status="queued", max_attempts=MAX_ATTEMPTS,
+            prompt_version="scope-extraction-v2", schema_version=SCHEMA_VERSION, run_kind="scope", status="queued", max_attempts=MAX_ATTEMPTS,
             attempts=0, updated_at=datetime.now(timezone.utc))
         db.add(run)
         db.commit()
@@ -523,7 +577,9 @@ async def extract_scope(session_id: uuid.UUID, context: CsrfProtectedSession, db
     state.active_run_id = None
     state.updated_at = datetime.now(timezone.utc)
     db.commit()
-    return {"run_id": run.id, "status": run.status, "items": [item.id for item in created], "withdrawn": [item.id for item in withdrawn], "questions": (run.result or {}).get("clarification_questions", [])}
+    accepted_questions = [question for question in (run.result or {}).get("clarification_questions", [])
+                          if _question_evidence(question, lines)[1] is None][:3]
+    return {"run_id": run.id, "status": run.status, "items": [item.id for item in created], "withdrawn": [item.id for item in withdrawn], "questions": accepted_questions}
 
 
 @router.post("/live-sessions/{session_id}/scope-items", response_model=ScopeItemOutput, status_code=201)

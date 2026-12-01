@@ -1,0 +1,8 @@
+{
+  "version": "scope-buildability-v1",
+  "cases": [
+    {"id": "coaching", "source": "Listen carefully during sales calls. Practice your pitch and build confidence.", "requirements": [], "questions": ["Are there any required fields or triggers that need to be captured?", "What specific requirements are being discussed?"], "expected_items": 0, "expected_rejections": 2},
+    {"id": "lead-routing", "source": "When a lead arrives by webhook, require email. If region is NA, route to north-america. Send the lead to the CRM.", "requirements": [{"title": "Lead arrival", "statement": "When a lead arrives by webhook", "automation_component": "trigger"}, {"title": "Regional routing", "statement": "If region is NA, route to north-america.", "automation_component": "condition"}, {"title": "CRM update", "statement": "Send the lead to the CRM.", "automation_component": "action"}, {"title": "Email field", "statement": "require email", "automation_component": "field_mapping"}], "questions": [], "expected_items": 4, "expected_rejections": 0},
+    {"id": "ambiguous", "source": "Route big accounts to the senior sales queue.", "requirements": [], "questions": ["You said \"big accounts\" — what company size counts?"], "expected_items": 1, "expected_rejections": 0}
+  ]
+}
