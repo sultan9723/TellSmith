@@ -369,7 +369,7 @@ async def _request_completion(settings: Settings, source_text: str, source_id: s
         },
     }
     headers = {"x-goog-api-key": settings.gemini_api_key, "Content-Type": "application/json"}
-    async with httpx.AsyncClient(base_url="https://generativanguage.googleapis.com/v1beta", timeout=settings.gemini_timeout_seconds) as client:
+    async with httpx.AsyncClient(base_url="https://generativelanguage.googleapis.com/v1beta", timeout=settings.gemini_timeout_seconds) as client:
         for attempt in range(2):
             try:
                 response = await client.post(f"/models/{settings.gemini_model}:generateContent", headers=headers, json=payload)
