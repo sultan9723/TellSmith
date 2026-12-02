@@ -464,7 +464,10 @@ export default function LiveWorkspace({ params }: { params: Promise<{ projectId:
       setScopeRequest({ sessionId, result });
       if (result.status === "succeeded") {
         const items = await scopeItems(sessionId);
-        if (selectedIdRef.current === sessionId) setScope(items);
+        if (selectedIdRef.current === sessionId) {
+          setScope(items);
+          setTab("proposed");
+        }
       }
     }
     catch (e) { if (selectedIdRef.current === sessionId) setScopeError(friendlyError(e, "Drafting from the transcript didn’t finish.")); }
@@ -609,6 +612,7 @@ export default function LiveWorkspace({ params }: { params: Promise<{ projectId:
   const proposed = scope.filter(item => item.status === "proposed");
   const needsEvidence = scope.filter(item => item.status === "needs_evidence");
   const approvedScope = scope.filter(item => item.status === "approved");
+  const canDraftFromTranscript = Boolean(selected && transcript.length > 0 && proposed.length === 0 && approvedScope.length === 0);
   const dropped = scope.filter(item => item.status === "rejected");
   // needs_evidence items belong in Proposed: they are awaiting review and must stay
   // reachable so they can be edited or dropped. With only two tabs they would
@@ -834,6 +838,17 @@ export default function LiveWorkspace({ params }: { params: Promise<{ projectId:
             <div className="ws-reqs-list">
               {scopeError && <p role="alert" className="notice notice-error">{scopeError}</p>}
               {scopeLoading && <p role="status" aria-live="polite">Drafting requirements from the transcript…</p>}
+              {canDraftFromTranscript && (
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={scopeLoading}
+                  aria-busy={scopeLoading}
+                  onClick={() => { setTab("proposed"); void runScopeExtraction(false); }}
+                >
+                  {scopeLoading ? "Drafting…" : "Draft from transcript"}
+                </button>
+              )}
               {scopeProgress?.failed && <div role="alert" className="notice notice-error"><span>{scopeProgress.message}</span><button type="button" className="btn btn-secondary btn-sm" disabled={scopeLoading} onClick={() => void runScopeExtraction(true)}>Retry</button></div>}
               {selected && !isEngineer && tab !== "approved" && (
                 <div className="notice notice-info" style={{ flexDirection: "column" }}>
