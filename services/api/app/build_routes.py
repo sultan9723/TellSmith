@@ -11,7 +11,7 @@ from fastapi import APIRouter, HTTPException, Response
 from sqlalchemy import func, select
 
 from app.auth import CsrfProtectedSession, CurrentSession, Db, require_membership
-from app.automation import compile_approved_scope, n8n_workflow, resolve_action_endpoint
+from app.automation import SYNTHETIC_MOCK_CRM_ENDPOINT, compile_approved_scope, n8n_workflow, resolve_action_endpoint
 from app.analysis_worker import build_case_passed, build_scope_is_current, materialize_app_preview
 from app.generated_preview import apply_supported_preview_change
 from app.live_routes import event, session_or_404
@@ -45,7 +45,7 @@ def _preview_mock_only(spec: dict) -> None:
         resolved = resolve_action_endpoint(spec, action)
         if resolved is not None:
             destinations.append(resolved[1]["url"])
-    if not destinations or any(url.rstrip("/").casefold() != "http://mock-crm:8080/v1/updates" for url in destinations):
+    if not destinations or any(url.rstrip("/").casefold() != SYNTHETIC_MOCK_CRM_ENDPOINT for url in destinations):
         raise HTTPException(409, "Preview is restricted to the configured synthetic mock CRM.")
 
 

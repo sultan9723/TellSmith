@@ -1,4 +1,4 @@
-from app.automation import compile_approved_scope, evidence_coverage_gaps, execute_mock, locked_scope_spec, n8n_workflow, parse_routing_rule, resolve_action_endpoint, synthetic_validation_cases, validate_spec
+from app.automation import SYNTHETIC_MOCK_CRM_ENDPOINT, compile_approved_scope, evidence_coverage_gaps, execute_mock, locked_scope_spec, n8n_workflow, parse_routing_rule, resolve_action_endpoint, synthetic_validation_cases, validate_spec
 
 
 def test_synthetic_validation_cases_derive_from_three_and_four_field_specs():
@@ -174,6 +174,31 @@ def test_compile_approved_scope_surfaces_unmapped_item():
     spec, missing = compile_approved_scope([{"id": "scope-unmapped", "configuration": {}, "evidence": []}])
     assert spec is None
     assert "scope-unmapped" in missing[0]
+
+
+def test_demo6_stored_route_shape_preserves_destinations_and_resolves_legacy_crm():
+    stored = {
+        "name": "Inbound Lead Intake",
+        "actions": [{"type": "post", "method": "createLead", "system": "CRM"}],
+        "systems": [{"url": None, "kind": "CRM", "name": "CRM"}],
+        "routing_rules": [
+            {"action": "route to north-america queue", "condition": "region == 'North America'"},
+            {"action": "route to eu queue", "condition": "region == 'Europe'"},
+            {"action": "reject lead", "condition": "region not in ('North America', 'Europe')"},
+        ],
+        "field_mappings": [{"source": "name", "target": "name"}, {"source": "email", "target": "email"}, {"source": "region", "target": "region"}],
+        "required_fields": ["name", "email", "region"],
+        "failure_behavior": "Record CRM failures and stop processing.",
+        "evidence": [{"line_id": "demo-011", "excerpt": "North America goes to the north-america queue, Europe goes to the eu queue."}],
+        "missing_details": [],
+    }
+    spec, missing = compile_approved_scope([{"id": "demo6-item", "title": "Inbound Lead Intake", "configuration": stored, "evidence": stored["evidence"]}])
+    assert spec is not None
+    assert parse_routing_rule(spec["routing_rules"][0]) == ("North America", "north-america queue")
+    assert parse_routing_rule(spec["routing_rules"][1]) == ("Europe", "eu queue")
+    assert "Routing rules must use region equality and an explicit route destination." not in missing
+    resolved = resolve_action_endpoint(spec, spec["actions"][0])
+    assert resolved and resolved[1]["url"] == SYNTHETIC_MOCK_CRM_ENDPOINT and resolved[1]["method"] == "POST"
 
 
 def _mapped_item(item_id="scope-mapped"):
