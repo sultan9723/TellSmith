@@ -287,11 +287,37 @@ def resolve_action_endpoint(spec: dict[str, Any], action: Any) -> tuple[dict[str
     if (not isinstance(url, str) or not url.strip()) and str(system.get("name", "")).casefold() in {"crm", "mock-crm"}:
         url = SYNTHETIC_MOCK_CRM_ENDPOINT
     method = action.get("method")
+    # Extraction writes the method as a phrase -- "POST lead with receipt capture"
+    # -- because it is describing the step, not filling in an HTTP verb. Accept it
+    # only when POST is the leading token, so a phrase like "do not POST" cannot
+    # match. Nothing about the destination is taken from the model: the URL still
+    # comes from the resolved system or the server's synthetic endpoint.
+    if isinstance(method, str) and method.strip().split(" ")[0].upper() == "POST":
+        method = "POST"
     if isinstance(method, str) and method.casefold() in {"createlead", "create_lead"} and str(action.get("type", "")).casefold() in {"post", "http_post"}:
         method = "POST"
     if not isinstance(url, str) or not url.strip() or not isinstance(method, str) or method.upper() != "POST":
         return None
     return system, {**action, "method": method.upper(), "url": url.strip()}
+
+
+def unresolved_action_reason(spec: dict[str, Any], action: Any) -> str:
+    """Say which check one action failed, in the engineer's words."""
+    if not isinstance(action, dict):
+        return "one action is not an object"
+    label = str(action.get("type") or "action")
+    reference = action.get("system")
+    system = resolve_system(spec, reference)
+    if system is None:
+        known = [str(entry.get("name")) for entry in (spec.get("systems") or [])
+                 if isinstance(entry, dict) and entry.get("name")]
+        return (f"{label!r} names the system {str(reference)!r}, which is not one of "
+                f"{known or ['no systems at all']}")
+    name = str(system.get("name") or "")
+    url = system.get("url")
+    if not (isinstance(url, str) and url.strip()) and name.casefold() not in {"crm", "mock-crm"}:
+        return f"{label!r} targets {name!r}, which has no URL"
+    return f"{label!r} on {name!r} has the method {str(action.get('method'))!r} rather than POST"
 
 
 def validate_spec(spec: dict[str, Any]) -> list[str]:
@@ -305,7 +331,10 @@ def validate_spec(spec: dict[str, Any]) -> list[str]:
             missing.append(_ROUTING_RULE_GAP)
     actions = spec.get("actions") or []
     if actions and not any(resolve_action_endpoint(spec, action) for action in actions):
-        missing.append("An HTTP POST action must resolve to a configured system endpoint.")
+        # Naming the near-miss matters: every action here is one field away from
+        # resolving, and the bare sentence told the engineer none of that.
+        reasons = "; ".join(unresolved_action_reason(spec, action) for action in actions)
+        missing.append("An HTTP POST action must resolve to a configured system endpoint. " + reasons + ".")
     # Provider-supplied missing_details are advisory, but older responses may
     # retain the routing warning even after the server parser accepts the
     # supported single- or double-quoted equality grammar. Do not let that
@@ -342,7 +371,8 @@ def n8n_workflow(spec: dict[str, Any], artifact_id: str | None, metadata: dict[s
     if missing:
         raise HTTPException(409, "Resolve automation details before export: " + " ".join(missing))
     name = str(spec.get("name") or "TellSmith automation")
-    action_endpoint = next((resolve_action_endpoint(spec, action) for action in spec.get("actions", []) or []), None)
+    action_endpoint = next((resolved for action in spec.get("actions", []) or []
+                            if (resolved := resolve_action_endpoint(spec, action)) is not None), None)
     if action_endpoint is None:
         raise HTTPException(409, "The approved automation must specify an HTTP POST action with a configured system endpoint")
     _, action = action_endpoint
@@ -382,7 +412,8 @@ def n8n_workflow(spec: dict[str, Any], artifact_id: str | None, metadata: dict[s
 
 
 def execute_mock(spec: dict[str, Any], lead: dict[str, Any]) -> dict[str, Any]:
-    action_endpoint = next((resolve_action_endpoint(spec, action) for action in spec.get("actions", []) or []), None)
+    action_endpoint = next((resolved for action in spec.get("actions", []) or []
+                            if (resolved := resolve_action_endpoint(spec, action)) is not None), None)
     if action_endpoint is None:
         return {"status": "failed", "failure_code": "invalid_action_endpoint", "evidence": {"synthetic": True, "mock_crm": True, "input": lead}}
     missing = [field for field in spec.get("required_fields", []) if lead.get(field) in (None, "")]
