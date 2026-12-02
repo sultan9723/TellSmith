@@ -18,6 +18,11 @@ class Settings(BaseSettings):
     livekit_token_minutes: int = Field(default=10, ge=1, le=10)
     agent_enabled: bool = False
     agent_name: str = "tellsmith-engineer"
+    # Text analysis uses Gemini. Groq remains separately configurable for the
+    # optional automation agent and is not used by app.text_analysis.
+    gemini_api_key: str | None = None
+    gemini_model: str = "gemini-2.5-flash"
+    gemini_timeout_seconds: float = Field(default=20.0, ge=2.0, le=60.0)
     groq_api_key: str | None = None
     groq_model: str = "openai/gpt-oss-120b"
     groq_timeout_seconds: float = Field(default=20.0, ge=2.0, le=60.0)

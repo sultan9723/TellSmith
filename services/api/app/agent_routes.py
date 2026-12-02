@@ -62,7 +62,7 @@ async def text_analysis(session_id: uuid.UUID, data: TextAnalysisInput, context:
     settings = get_settings()
     run = TextAnalysisRun(id=uuid.uuid4(), organization_id=meeting.organization_id, project_id=meeting.project_id,
         live_session_id=meeting.id, requested_by_user_id=context.user.id, idempotency_key=key, request_hash=digest,
-        request_payload=data.model_dump(mode="json"), provider="groq", model=settings.groq_model,
+        request_payload=data.model_dump(mode="json"), provider="gemini", model=settings.gemini_model,
         prompt_version=PROMPT_VERSION, schema_version=SCHEMA_VERSION, status="queued", max_attempts=MAX_ATTEMPTS,
         attempts=0, updated_at=datetime.now(timezone.utc))
     db.add(run)
@@ -143,7 +143,7 @@ async def retry_analysis_run(run_id: uuid.UUID, context: CsrfProtectedSession, d
             raise HTTPException(409, "Scope extraction is already active or its session state is unavailable")
     run = TextAnalysisRun(id=uuid.uuid4(), organization_id=previous.organization_id, project_id=previous.project_id,
         live_session_id=previous.live_session_id, requested_by_user_id=context.user.id, idempotency_key=key,
-        request_hash=digest, request_payload=previous.request_payload, provider=previous.provider, model=settings.groq_model,
+        request_hash=digest, request_payload=previous.request_payload, provider=previous.provider, model=settings.gemini_model,
         prompt_version=PROMPT_VERSION, schema_version=SCHEMA_VERSION, parent_run_id=previous.id,
         run_kind=previous.run_kind,
         status="queued", max_attempts=MAX_ATTEMPTS, updated_at=datetime.now(timezone.utc))
