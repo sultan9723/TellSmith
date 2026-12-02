@@ -22,6 +22,29 @@ async def test_ambiguous_analysis_returns_questions(monkeypatch):
 
 
 @pytest.mark.anyio
+async def test_lead_assignment_meta_questions_produce_no_scope_requirements(monkeypatch):
+    source = "What specific requirements are being discussed?"
+    async def fake(*_args):
+        return {
+            "clarification_needed": True,
+            "clarification_questions": [
+                "Open question: no automation configuration to compile",
+                "What specific requirements are being discussed?",
+            ],
+            "requirements": [{
+                "title": "Open question: no automation configuration to compile",
+                "statement": "What specific requirements are being discussed?",
+                "suggested_acceptance_criteria": [], "evidence": [{"excerpt": source, "source_id": None}],
+            }],
+            "decisions": [],
+        }
+    monkeypatch.setattr("app.text_analysis._request_completion", fake)
+    result = await analyze_text(settings(), TextAnalysisInput(source_text=source))
+    assert result.requirements == []
+    assert result.clarification_questions == []
+
+
+@pytest.mark.anyio
 async def test_scope_exclusion_is_mapped_to_labeled_decision_not_requirement(monkeypatch):
     source = "Email invitations are excluded from this release."
     async def fake(*_args):

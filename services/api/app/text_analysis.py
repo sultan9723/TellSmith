@@ -287,11 +287,22 @@ def _normalize_semantics(result: TextAnalysisOutput) -> TextAnalysisOutput:
     undecided_pattern = re.compile(r"\b(?:not\s+(?:yet\s+)?(?:been\s+)?decided|undecided|pending\s+decision|unclear|unresolved|not\s+settled|open\s+(?:question|issue))\b")
     agreement_pattern = re.compile(r"\b(?:we|team|stakeholders?)\s+(?:explicitly\s+)?(?:agreed|decided|approved|confirmed)\b|\b(?:project|release|version|scope)\b")
     negated_agreement_pattern = re.compile(r"\b(?:we|team|stakeholders?)\s+(?:have|has|had|did|do)\s+not\s+(?:agree|agreed|decide|decided)\b|\bnot\s+agreed\b")
+    # A model sometimes turns a conversation-level prompt into a requirement
+    # (for example, "What specific requirements are being discussed?").  These
+    # are not automation statements and must not become approvable scope.
+    generic_question_pattern = re.compile(
+        r"^\s*(?:open\s+question\s*:\s*|what\s+(?:specific\s+)?requirements?\b|"
+        r"are\s+there\s+any\s+required\s+fields\b|what\s+.*\b(?:need|needs)\s+to\s+be\s+captured\b|"
+        r"no\s+automation\s+configuration\s+to\s+compile\b)",
+        re.IGNORECASE,
+    )
     requirements = []
     decisions = list(result.decisions)
-    questions = list(result.clarification_questions)
+    questions = [question for question in result.clarification_questions if not generic_question_pattern.search(question)]
     for requirement in result.requirements:
         text = f"{requirement.title} {requirement.statement}".lower()
+        if generic_question_pattern.search(text) or requirement.statement.rstrip().endswith("?"):
+            continue
         has_exclusion = exclusion_pattern.search(text)
         has_agreement_context = agreement_pattern.search(text)
         has_negated_agreement = negated_agreement_pattern.search(text)
