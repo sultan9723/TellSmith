@@ -1,4 +1,4 @@
-"""Bounded, provenance-preserving text analysis through Groq."""
+"""Bounded, provenance-preserving text analysis through Google Gemini."""
 
 import asyncio
 import copy
@@ -126,10 +126,11 @@ SYSTEM_PROMPT = (
     "timestamps, actors, or implementation status. Do not execute code or approve anything."
 )
 
-# GPT-OSS supports Groq strict structured outputs. Keeping this schema
-# explicit prevents the model from returning shorthand strings for automation
-# systems/actions or omitting required fields before Pydantic validation.
-GROQ_RESPONSE_SCHEMA: dict[str, Any] = {
+# Gemini structured JSON output uses the same response contract validated by
+# TextAnalysisOutput below. Keeping this schema explicit prevents shorthand
+# strings for automation systems/actions and makes provider-side validation
+# complementary to our evidence checks.
+GEMINI_RESPONSE_SCHEMA: dict[str, Any] = {
     "type": "object",
     "additionalProperties": False,
     "required": ["clarification_needed", "clarification_questions", "requirements", "decisions", "automation_spec"],
@@ -209,7 +210,7 @@ def _resolve_evidence_references(raw: dict[str, Any], source_text: str, source_i
                 if "segment_id" in evidence:
                     segment_id = evidence["segment_id"]
                     if segment_id not in segments:
-                        raise HTTPException(status_code=502, detail=f"Groq evidence validation failed ({collection_name}.segment_id unknown)")
+                        raise HTTPException(status_code=502, detail=f"Gemini evidence validation failed ({collection_name}.segment_id unknown)")
                     evidence["excerpt"] = segments[segment_id]
                     evidence["source_id"] = source_id
                 elif "excerpt" in evidence:
@@ -226,7 +227,7 @@ def _resolve_evidence_references(raw: dict[str, Any], source_text: str, source_i
             if "segment_id" in evidence:
                 segment_id = evidence["segment_id"]
                 if segment_id not in segments:
-                    raise HTTPException(status_code=502, detail="Groq automation-spec evidence validation failed (segment_id unknown)")
+                    raise HTTPException(status_code=502, detail="Gemini automation-spec evidence validation failed (segment_id unknown)")
                 evidence["excerpt"] = segments[segment_id]
                 evidence["source_id"] = source_id
             elif "excerpt" in evidence:
@@ -244,20 +245,20 @@ def _validate_evidence(result: TextAnalysisOutput, source_text: str, source_id: 
             for evidence_index, evidence in enumerate(item.evidence):
                 path = f"{collection_name}[{item_index}].evidence[{evidence_index}]"
                 if evidence.excerpt not in source_text:
-                    raise HTTPException(status_code=502, detail=f"Groq evidence validation failed ({path}.excerpt not present in submitted source)")
+                    raise HTTPException(status_code=502, detail=f"Gemini evidence validation failed ({path}.excerpt not present in submitted source)")
                 if evidence.source_id != source_id:
-                    raise HTTPException(status_code=502, detail=f"Groq evidence validation failed ({path}.source_id unsupported)")
+                    raise HTTPException(status_code=502, detail=f"Gemini evidence validation failed ({path}.source_id unsupported)")
                 if evidence.segment_id and segments.get(evidence.segment_id) != evidence.excerpt:
-                    raise HTTPException(status_code=502, detail=f"Groq evidence validation failed ({path}.segment_id does not resolve to excerpt)")
+                    raise HTTPException(status_code=502, detail=f"Gemini evidence validation failed ({path}.segment_id does not resolve to excerpt)")
     if result.automation_spec:
         for evidence_index, evidence in enumerate(result.automation_spec.evidence):
             path = f"automation_spec.evidence[{evidence_index}]"
             if evidence.excerpt not in source_text:
-                raise HTTPException(status_code=502, detail=f"Groq automation-spec evidence validation failed ({path}.excerpt not present in submitted source)")
+                raise HTTPException(status_code=502, detail=f"Gemini automation-spec evidence validation failed ({path}.excerpt not present in submitted source)")
             if evidence.source_id != source_id:
-                raise HTTPException(status_code=502, detail=f"Groq automation-spec evidence validation failed ({path}.source_id unsupported)")
+                raise HTTPException(status_code=502, detail=f"Gemini automation-spec evidence validation failed ({path}.source_id unsupported)")
             if evidence.segment_id and segments.get(evidence.segment_id) != evidence.excerpt:
-                raise HTTPException(status_code=502, detail=f"Groq automation-spec evidence validation failed ({path}.segment_id does not resolve to excerpt)")
+                raise HTTPException(status_code=502, detail=f"Gemini automation-spec evidence validation failed ({path}.segment_id does not resolve to excerpt)")
 
 
 _STOPWORDS = {"a", "an", "and", "are", "as", "be", "by", "for", "from", "in", "is", "of", "on", "or", "the", "to", "via", "with"}
@@ -279,7 +280,7 @@ def _validate_semantic_support(result: TextAnalysisOutput) -> None:
             minimum = 1 if len(claim_tokens) <= 2 else 2
             if len(overlap) < minimum:
                 logger.warning("analysis_validation stage=semantic field=%s[%d] overlap=%d minimum=%d", collection_name, index, len(overlap), minimum)
-                raise HTTPException(status_code=502, detail=f"Groq evidence semantic validation failed ({collection_name}[{index}])")
+                raise HTTPException(status_code=502, detail=f"Gemini evidence semantic validation failed ({collection_name}[{index}])")
 
 
 def _normalize_semantics(result: TextAnalysisOutput) -> TextAnalysisOutput:
@@ -329,8 +330,8 @@ def _normalize_semantics(result: TextAnalysisOutput) -> TextAnalysisOutput:
 
 
 async def _request_completion(settings: Settings, source_text: str, source_id: str | None) -> dict[str, Any]:
-    if not settings.groq_api_key:
-        raise HTTPException(status_code=503, detail="Groq text analysis is not configured")
+    if not settings.gemini_api_key:
+        raise HTTPException(status_code=503, detail="Gemini text analysis is not configured")
     segments = _source_segments(source_text)
     example_segment = next(iter(segments), "seg-000000-001")
     shape = {
@@ -358,35 +359,31 @@ async def _request_completion(settings: Settings, source_text: str, source_id: s
         "\nSource segment catalogue (the only valid evidence references):\n" + catalogue
     )
     payload = {
-        "model": settings.groq_model,
-        # GPT-OSS spends part of its completion budget on reasoning. Keep the
-        # budget bounded, but leave enough room for the structured automation
-        # object in the discovery-demo prompt.
-        "temperature": 0.1,
-        "reasoning_effort": "low",
-        "max_completion_tokens": 6000,
-        "response_format": {"type": "json_schema", "json_schema": {"name": "tellsmith_text_analysis", "strict": True, "schema": GROQ_RESPONSE_SCHEMA}},
-        "messages": [
-            {"role": "system", "content": prompt},
-            {"role": "user", "content": f"Source ID: {source_id or '(none)'}\n<source>\n{source_text}\n</source>\n<segment_catalogue>\n{catalogue}\n</segment_catalogue>"},
-        ],
+        "systemInstruction": {"parts": [{"text": prompt}]},
+        "contents": [{"role": "user", "parts": [{"text": f"Source ID: {source_id or '(none)'}\n<source>\n{source_text}\n</source>\n<segment_catalogue>\n{catalogue}\n</segment_catalogue>"}]}],
+        "generationConfig": {
+            "temperature": 0.1,
+            "maxOutputTokens": 6000,
+            "responseMimeType": "application/json",
+            "responseJsonSchema": GEMINI_RESPONSE_SCHEMA,
+        },
     }
-    headers = {"Authorization": f"Bearer {settings.groq_api_key}", "Content-Type": "application/json"}
-    async with httpx.AsyncClient(base_url="https://api.groq.com/openai", timeout=settings.groq_timeout_seconds) as client:
+    headers = {"x-goog-api-key": settings.gemini_api_key, "Content-Type": "application/json"}
+    async with httpx.AsyncClient(base_url="https://generativanguage.googleapis.com/v1beta", timeout=settings.gemini_timeout_seconds) as client:
         for attempt in range(2):
             try:
-                response = await client.post("/v1/chat/completions", headers=headers, json=payload)
-                logger.info("analysis_provider status=%d prompt=%s schema=%s", response.status_code, PROMPT_VERSION, SCHEMA_VERSION)
+                response = await client.post(f"/models/{settings.gemini_model}:generateContent", headers=headers, json=payload)
+                logger.info("analysis_provider provider=gemini status=%d prompt=%s schema=%s", response.status_code, PROMPT_VERSION, SCHEMA_VERSION)
             except httpx.TimeoutException as exc:
                 logger.warning("analysis_provider_connection type=%s", type(exc).__name__)
                 if attempt == 0:
                     continue
-                raise HTTPException(status_code=504, detail="Groq text analysis timed out") from exc
+                raise HTTPException(status_code=504, detail="Gemini text analysis timed out") from exc
             except httpx.HTTPError as exc:
                 logger.warning("analysis_provider_connection type=%s", type(exc).__name__)
                 if attempt == 0:
                     continue
-                raise HTTPException(status_code=503, detail="Groq text analysis is unavailable") from exc
+                raise HTTPException(status_code=503, detail="Gemini text analysis is unavailable") from exc
             if response.status_code == 429:
                 if attempt == 0:
                     try:
@@ -395,13 +392,13 @@ async def _request_completion(settings: Settings, source_text: str, source_id: s
                         delay = 1.0
                     await asyncio.sleep(max(0.0, delay))
                     continue
-                raise HTTPException(status_code=429, detail="Groq rate limit reached; retry later", headers={"Retry-After": response.headers.get("Retry-After", "2")})
+                raise HTTPException(status_code=429, detail="Gemini rate limit reached; retry later", headers={"Retry-After": response.headers.get("Retry-After", "2")})
             if response.status_code in {401, 403}:
-                raise HTTPException(status_code=502, detail="Groq rejected the configured credentials")
+                raise HTTPException(status_code=502, detail="Gemini rejected the configured credentials")
             if response.status_code >= 500:
                 if attempt == 0:
                     continue
-                raise HTTPException(status_code=503, detail="Groq text analysis is unavailable")
+                raise HTTPException(status_code=503, detail="Gemini text analysis is unavailable")
             if response.status_code >= 400:
                 provider_code = None
                 try:
@@ -414,14 +411,15 @@ async def _request_completion(settings: Settings, source_text: str, source_id: s
                     pass
                 suffix = f"; provider code {provider_code}" if provider_code else ""
                 logger.warning("analysis_provider_rejected status=%d code=%s", response.status_code, provider_code or "unspecified")
-                raise HTTPException(status_code=502, detail=f"Groq request rejected (HTTP {response.status_code}{suffix})")
+                raise HTTPException(status_code=502, detail=f"Gemini request rejected (HTTP {response.status_code}{suffix})")
             try:
                 body = response.json()
-                return json.loads(body["choices"][0]["message"]["content"])
+                text = body["candidates"][0]["content"]["parts"][0]["text"]
+                return json.loads(text)
             except (ValueError, KeyError, IndexError, TypeError) as exc:
                 logger.warning("analysis_validation stage=response_parsing type=%s", type(exc).__name__)
-                raise HTTPException(status_code=502, detail="Groq returned malformed analysis output (response shape)") from exc
-    raise HTTPException(status_code=503, detail="Groq text analysis is unavailable")
+                raise HTTPException(status_code=502, detail="Gemini returned malformed analysis output (response shape)") from exc
+    raise HTTPException(status_code=503, detail="Gemini text analysis is unavailable")
 
 
 async def analyze_text(settings: Settings, data: TextAnalysisInput) -> TextAnalysisOutput:
@@ -442,7 +440,7 @@ async def analyze_text(settings: Settings, data: TextAnalysisInput) -> TextAnaly
                     fields.append(location)
                 logger.warning("analysis_validation stage=schema field=%s type=%s", location, error.get("type", "unknown"))
         suffix = f"; fields: {', '.join(fields[:8])}" if fields else ""
-        raise HTTPException(status_code=502, detail=f"Groq returned an invalid analysis structure{suffix}") from exc
+        raise HTTPException(status_code=502, detail=f"Gemini returned an invalid analysis structure{suffix}") from exc
     try:
         _validate_evidence(result, data.source_text, data.source_id)
     except HTTPException as exc:

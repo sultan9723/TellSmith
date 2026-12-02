@@ -1,4 +1,4 @@
-"""Durable, single-concurrency worker for Groq text-analysis runs."""
+"""Durable, single-concurrency worker for Gemini text-analysis runs."""
 import asyncio
 import hashlib
 import json
@@ -127,7 +127,7 @@ def enqueue_scope_work(db: Session, session_id: uuid.UUID | None = None, actor_i
             run = TextAnalysisRun(id=uuid.uuid4(), organization_id=session.organization_id, project_id=session.project_id,
                 live_session_id=session.id, requested_by_user_id=actor, idempotency_key=key,
                 request_hash=payload_hash(source_payload), request_payload=source_payload,
-                provider="groq", model=settings.groq_model, prompt_version="scope-extraction-v1",
+                provider="gemini", model=settings.gemini_model, prompt_version="scope-extraction-v1",
                 schema_version="scope-extraction-v1", run_kind="scope", status="queued", max_attempts=MAX_ATTEMPTS,
                 attempts=0, updated_at=utcnow())
             db.add(run)
@@ -466,19 +466,19 @@ def _failure(exc: Exception) -> tuple[str, str, bool, float | None]:
             return "provider_unavailable", "The text analysis provider is temporarily unavailable.", True, None
         if exc.status_code == 502:
             detail = str(exc.detail)
-            if detail.startswith("Groq evidence semantic validation failed"):
+            if detail.startswith(("Groq evidence semantic validation failed", "Gemini evidence semantic validation failed")):
                 return "semantic_validation", detail, False, None
-            if detail == "Groq rejected the configured credentials":
+            if detail in {"Groq rejected the configured credentials", "Gemini rejected the configured credentials"}:
                 return "provider_authentication", "The analysis provider rejected its configured credentials.", False, None
-            if detail.startswith("Groq request rejected"):
+            if detail.startswith(("Groq request rejected", "Gemini request rejected")):
                 return "provider_http_rejected", detail, False, None
-            if detail.startswith("Groq returned malformed"):
+            if detail.startswith(("Groq returned malformed", "Gemini returned malformed")):
                 return "provider_malformed_output", detail, False, None
-            if detail.startswith("Groq returned an invalid analysis structure"):
+            if detail.startswith(("Groq returned an invalid analysis structure", "Gemini returned an invalid analysis structure")):
                 return "schema_validation", detail, False, None
-            if detail.startswith("Groq evidence validation failed"):
+            if detail.startswith(("Groq evidence validation failed", "Gemini evidence validation failed")):
                 return "evidence_validation", detail, False, None
-            if detail.startswith("Groq automation-spec evidence validation failed"):
+            if detail.startswith(("Groq automation-spec evidence validation failed", "Gemini automation-spec evidence validation failed")):
                 return "automation_evidence_validation", detail, False, None
             return "provider_error", "The text analysis provider rejected or returned invalid output.", False, None
         return "provider_error", "The text analysis request failed.", False, None

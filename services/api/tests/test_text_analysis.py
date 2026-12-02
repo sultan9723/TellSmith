@@ -6,7 +6,7 @@ from app.text_analysis import TextAnalysisInput, _source_segments, analyze_text
 
 
 def settings(**overrides):
-    values = {"groq_api_key": "test-key", "groq_model": "openai/gpt-oss-120b"}
+    values = {"gemini_api_key": "test-key", "gemini_model": "gemini-2.5-flash"}
     values.update(overrides)
     return Settings(**values)
 
@@ -204,7 +204,7 @@ async def test_evidence_must_be_exact_source_text(monkeypatch):
 @pytest.mark.anyio
 async def test_missing_key_fails_closed():
     with pytest.raises(HTTPException) as error:
-        await analyze_text(settings(groq_api_key=None), TextAnalysisInput(source_text="A requirement."))
+        await analyze_text(settings(gemini_api_key=None), TextAnalysisInput(source_text="A requirement."))
     assert error.value.status_code == 503
 
 
@@ -267,21 +267,39 @@ async def test_timeout_retries_once_then_returns_gateway_timeout(monkeypatch):
 
 
 @pytest.mark.anyio
-async def test_groq_request_uses_reasoning_budget_for_demo_automation(monkeypatch):
+async def test_gemini_request_uses_structured_json_for_demo_automation(monkeypatch):
     class CaptureClient(FakeClient):
         request_json = None
 
         async def post(self, *args, **kwargs):
             CaptureClient.request_json = kwargs["json"]
-            return FakeResponse(200, {"choices": [{"message": {"content": '{"requirements": [], "decisions": []}'}}]})
+            return FakeResponse(200, {"candidates": [{"content": {"parts": [{"text": '{"requirements": [], "decisions": []}'}]}}]})
 
     monkeypatch.setattr("app.text_analysis.httpx.AsyncClient", CaptureClient)
     await analyze_text(settings(), TextAnalysisInput(source_text="A requirement."))
-    assert CaptureClient.request_json["reasoning_effort"] == "low"
-    assert CaptureClient.request_json["max_completion_tokens"] == 6000
-    assert CaptureClient.request_json["response_format"]["type"] == "json_schema"
-    assert CaptureClient.request_json["response_format"]["json_schema"]["strict"] is True
-    assert '"systems": [{"name": "string"' in CaptureClient.request_json["messages"][0]["content"]
+    assert CaptureClient.request_json["generationConfig"]["maxOutputTokens"] == 6000
+    assert CaptureClient.request_json["generationConfig"]["responseMimeType"] == "application/json"
+    assert "responseJsonSchema" in CaptureClient.request_json["generationConfig"]
+    assert CaptureClient.request_json["contents"][0]["role"] == "user"
+    assert '"systems": [{"name": "string"' in CaptureClient.request_json["systemInstruction"]["parts"][0]["text"]
+
+
+@pytest.mark.anyio
+async def test_gemini_request_uses_server_key_header_and_gemini_endpoint(monkeypatch):
+    class CaptureClient(FakeClient):
+        request_path = None
+        request_headers = None
+
+        async def post(self, path, *args, **kwargs):
+            CaptureClient.request_path = path
+            CaptureClient.request_headers = kwargs["headers"]
+            return FakeResponse(200, {"candidates": [{"content": {"parts": [{"text": '{"requirements": [], "decisions": []}'}]}}]})
+
+    monkeypatch.setattr("app.text_analysis.httpx.AsyncClient", CaptureClient)
+    await analyze_text(settings(gemini_api_key="server-only-test-key"), TextAnalysisInput(source_text="A requirement."))
+    assert CaptureClient.request_path == "/models/gemini-2.5-flash:generateContent"
+    assert CaptureClient.request_headers["x-goog-api-key"] == "server-only-test-key"
+    assert "Authorization" not in CaptureClient.request_headers
 
 
 @pytest.mark.anyio
