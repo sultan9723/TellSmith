@@ -458,6 +458,11 @@ def _failure(exc: Exception) -> tuple[str, str, bool, float | None]:
         if exc.status_code in {503, 504}:
             if "not configured" in detail.lower():
                 return "configuration", "Text analysis is not configured.", False, None
+            if detail == "Text analysis deadline exceeded":
+                # Our own deadline, not the provider's health. Reporting this as a
+                # provider outage was both untrue and retryable, so a run whose
+                # deadline had already passed was requeued to fail instantly again.
+                return "deadline_exceeded", "The analysis ran out of time before it could finish.", False, None
             return "provider_unavailable", "The text analysis provider is temporarily unavailable.", True, None
         if exc.status_code == 502:
             detail = str(exc.detail)
@@ -607,12 +612,21 @@ async def process_run(run_id: uuid.UUID, owner: str | None = None, analyzer=None
                 db.rollback()
                 return
             now = utcnow()
-            can_retry = retryable and current.attempts < current.max_attempts and (not current.deadline_at or now < current.deadline_at)
+            delay = retry_after if retry_after is not None else min(30.0, 2 ** max(0, current.attempts - 1)) + random.uniform(0, 0.5)
+            next_attempt_at = now + timedelta(seconds=max(0.0, delay))
+            # A retry scheduled past the run's own deadline cannot succeed: it is
+            # claimed, immediately exceeds the deadline, and fails again. The
+            # provider's Retry-After is routinely longer than DEADLINE_SECONDS, so
+            # this happened on every rate limit. Stop, and keep the real reason.
+            outlives_deadline = bool(current.deadline_at) and next_attempt_at >= current.deadline_at
+            can_retry = retryable and current.attempts < current.max_attempts and not outlives_deadline
             if can_retry:
-                delay = retry_after if retry_after is not None else min(30.0, 2 ** max(0, current.attempts - 1)) + random.uniform(0, 0.5)
                 current.status = "queued"
-                current.retry_after_at = now + timedelta(seconds=max(0.0, delay))
+                current.retry_after_at = next_attempt_at
             else:
+                if retryable and outlives_deadline:
+                    message = (f"{message} The next attempt would have been {int(delay)}s away, "
+                               "past the deadline for this analysis.")
                 current.status = "failed"
                 current.completed_at = now
                 current.retry_after_at = None

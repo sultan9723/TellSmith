@@ -240,3 +240,59 @@ def test_sweep_does_not_repoint_at_a_run_that_already_failed():
             db.commit()
         with SessionLocal() as db:
             assert db.get(ScopeExtractionState, uuid.UUID(session["id"])).active_run_id is None
+
+
+def test_deadline_exceeded_is_reported_as_itself_and_not_retried():
+    """Our own deadline is not a provider outage.
+
+    It used to be reported as provider_unavailable and marked retryable, so a run
+    whose deadline had passed was requeued to fail instantly, over and over.
+    """
+    from fastapi import HTTPException
+
+    from app.analysis_worker import _failure
+
+    code, _message, retryable, _after = _failure(HTTPException(status_code=504, detail="Text analysis deadline exceeded"))
+    assert code == "deadline_exceeded"
+    assert retryable is False
+    # A real provider timeout still reads as one, and is still worth retrying.
+    code, _message, retryable, _after = _failure(HTTPException(status_code=504, detail="Groq text analysis timed out"))
+    assert code == "provider_unavailable" and retryable is True
+
+
+@pytest.mark.anyio
+async def test_a_retry_past_the_deadline_fails_now_with_the_real_reason():
+    """Groq's Retry-After is routinely longer than DEADLINE_SECONDS.
+
+    Scheduling that retry guaranteed a run that could never succeed, so the run
+    must stop now and keep the reason it actually failed for.
+    """
+    from fastapi import HTTPException
+
+    with TestClient(app) as client:
+        headers, org, project, session, user = _account(client, "deadline-retry")
+        _line(client, headers, session)
+        _reset_extraction(session)
+        with SessionLocal() as db:
+            run = _scope_run(db, org, project, session, user, status="queued")
+            _point_state_at(db, session, run.id)
+            db.commit()
+            run_id = run.id
+
+        async def rate_limited(_settings, _payload):
+            raise HTTPException(status_code=429, detail="Groq rate limited", headers={"Retry-After": "900"})
+
+        db = SessionLocal()
+        try:
+            await process_run(run_id, analyzer=rate_limited, db=db)
+        finally:
+            db.close()
+
+        with SessionLocal() as db:
+            done = db.get(TextAnalysisRun, run_id)
+            assert done.status == "failed", "a retry it can never reach must not look queued"
+            assert done.error_code == "rate_limited", "the real reason must survive"
+            assert done.retry_after_at is None
+            assert "past the deadline" in done.error_message
+            # And the session is released, so the engineer can draft again.
+            assert db.get(ScopeExtractionState, uuid.UUID(session["id"])).active_run_id is None
