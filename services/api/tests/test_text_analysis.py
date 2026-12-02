@@ -357,7 +357,7 @@ async def test_openrouter_request_uses_openai_compatible_contract(monkeypatch):
             return FakeResponse(200, {"choices": [{"message": {"content": '{"requirements": [], "decisions": []}'}}]})
 
     monkeypatch.setattr("app.text_analysis.httpx.AsyncClient", CaptureClient)
-    await analyze_text(settings(text_analysis_provider="openrouter", openrouter_api_key="openrouter-test-key"), TextAnalysisInput(source_text="A requirement."))
+    await analyze_text(settings(text_analysis_provider="openrouter", openrouter_api_key="openrouter-test-key", openrouter_model="openai/gpt-oss-120b:free"), TextAnalysisInput(source_text="A requirement."))
     assert CaptureClient.base_url == "https://openrouter.ai/api/v1"
     assert CaptureClient.request_path == "/chat/completions"
     assert CaptureClient.request_headers["Authorization"] == "Bearer openrouter-test-key"

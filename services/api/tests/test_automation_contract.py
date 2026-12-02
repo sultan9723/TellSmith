@@ -134,6 +134,42 @@ def test_compile_approved_scope_keeps_typed_provenance():
     assert spec["fields"][0]["name"] == "email"
 
 
+def test_three_approved_lead_routing_requirements_compile_and_pass_build_check():
+    evidence = [{"line_id": "route-line", "excerpt": "North America goes to north-america; Europe goes to europe; unsupported regions are rejected."}]
+    items = [
+        {"id": "trigger", "configuration": {
+            "trigger": {"type": "webhook", "event": "inbound_lead"},
+            "required_fields": ["name", "email", "region"],
+            "field_mappings": [{"source": field, "target": field} for field in ("name", "email", "region")],
+        }, "evidence": [{"line_id": "fields-line", "excerpt": "Require name, email, and region."}]},
+        {"id": "routing", "title": "Route leads by region", "configuration": {
+            "conditions": [
+                {"field": "region", "operator": "equals", "value": "NA", "destination": "north-america"},
+                {"field": "region", "operator": "equals", "value": "EU", "destination": "europe"},
+                {"condition": "any other region is rejected", "action": "reject unsupported region"},
+            ],
+        }, "evidence": evidence},
+        {"id": "crm", "configuration": {
+            "systems": [{"name": "mock-crm", "kind": "crm", "url": "http://mock-crm:8080/v1/updates"}],
+            "actions": [{"type": "http_post", "method": "POST", "system": "mock-crm"}],
+            "failure_behavior": "Record CRM failures and stop.",
+        }, "evidence": [{"line_id": "crm-line", "excerpt": "Post complete leads to the mock CRM."}]},
+    ]
+    spec, missing = compile_approved_scope(items)
+    assert spec is not None, missing
+    assert not missing
+    assert validate_spec(spec) == []
+    assert [(rule["condition"], rule["action"]) for rule in spec["routing_rules"][:2]] == [
+        ('region == "NA"', "route to north-america"),
+        ('region == "EU"', "route to europe"),
+    ]
+    resolved = resolve_action_endpoint(spec, spec["actions"][0])
+    assert resolved and resolved[1]["url"] == "http://mock-crm:8080/v1/updates"
+    workflow = n8n_workflow(spec, None, {"tellsmith_build_id": "three-approved"})
+    route = next(node for node in workflow["nodes"] if node["id"] == "route")
+    assert [entry["outputKey"] for entry in route["parameters"]["rules"]["values"]] == ["north-america", "europe"]
+
+
 def test_compile_approved_scope_surfaces_unmapped_item():
     spec, missing = compile_approved_scope([{"id": "scope-unmapped", "configuration": {}, "evidence": []}])
     assert spec is None

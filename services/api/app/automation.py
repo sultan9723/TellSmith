@@ -14,8 +14,20 @@ from fastapi import HTTPException
 REQUIRED_SPEC_KEYS = ("trigger", "required_fields", "routing_rules", "actions", "failure_behavior")
 _CONDITION_RE = re.compile(r'^\s*([A-Za-z_][A-Za-z0-9_]*)\s*==\s*["\']([^"\']+)["\']\s*$')
 _ROUTE_ACTION_RE = re.compile(r"^\s*route\s+to\s+(.+?)\s*$", re.IGNORECASE)
-_REJECT_REGION_RE = re.compile(r"^\s*region\s+not\s+in\s+\[\s*[\"']([^\"']+)[\"']\s*\]\s*$", re.IGNORECASE)
+_REJECT_REGION_RE = re.compile(
+    r'''region\s+not\s+in\s*\[\s*["'][^"']+["'](?:\s*,\s*["'][^"']+["'])*\s*\]\s*$''',
+    re.IGNORECASE,
+)
+_REJECT_FALLBACK_RE = re.compile(
+    r'''(?:any|all|every)\s+other\s+regions?(?:\s+(?:is|are)\s+rejected)?|otherwise|(?:reject\s+)?(?:any\s+)?unsupported\s+regions?''',
+    re.IGNORECASE,
+)
 _ROUTING_RULE_GAP = "Routing rules must use region equality and an explicit route destination."
+_REGION_EVIDENCE_ALIASES = {
+    "na": ("na", "north america", "north-america"),
+    "eu": ("eu", "europe", "european"),
+    "emea": ("emea", "europe", "european"),
+}
 
 
 def synthetic_validation_cases(spec: dict[str, Any]) -> list[tuple[str, dict[str, Any], bool]]:
@@ -89,6 +101,37 @@ def _provenance(item: dict[str, Any]) -> tuple[str | None, list[str]]:
     return scope_id, line_ids
 
 
+def _compiled_routing_rules(config: dict[str, Any]) -> list[dict[str, Any]]:
+    """Normalize approved routing fields into the supported equality contract.
+
+    Older scope items may carry the typed ``conditions`` representation rather
+    than the provider-facing ``routing_rules`` list. Only an explicit region,
+    equality operator, value, and destination are converted; no route is
+    inferred from prose or an incomplete condition.
+    """
+    raw_rules = config.get("routing_rules")
+    if raw_rules is None:
+        raw_rules = config.get("conditions") or []
+    normalized: list[dict[str, Any]] = []
+    for rule in raw_rules:
+        if not isinstance(rule, dict):
+            normalized.append(rule)
+            continue
+        if isinstance(rule.get("condition"), str) and isinstance(rule.get("destination"), str) and not rule.get("action"):
+            normalized.append({**rule, "action": f"route to {rule['destination']}"})
+            continue
+        field = rule.get("field") or rule.get("left")
+        operator = str(rule.get("operator") or rule.get("operation") or "").casefold()
+        value = rule.get("value") or rule.get("right")
+        destination = rule.get("destination") or rule.get("queue")
+        if (isinstance(field, str) and field.casefold() == "region" and operator in {"equals", "equal", "=="}
+                and isinstance(value, str) and value.strip() and isinstance(destination, str) and destination.strip()):
+            normalized.append({**rule, "condition": f'region == "{value.strip()}"', "action": f"route to {destination.strip()}"})
+            continue
+        normalized.append(rule)
+    return normalized
+
+
 def compile_approved_scope(items: list[dict[str, Any]]) -> tuple[dict[str, Any] | None, list[str]]:
     """Compile approved scope items into one typed, traceable automation spec.
 
@@ -144,7 +187,7 @@ def compile_approved_scope(items: list[dict[str, Any]]) -> tuple[dict[str, Any] 
             if isinstance(mapping, dict):
                 typed["fields"].append({**mapping, "name": mapping.get("source"), "required": mapping.get("source") in required_fields, **stamp})
                 mapped = True
-        for rule in config.get("routing_rules") or []:
+        for rule in _compiled_routing_rules(config):
             if isinstance(rule, dict):
                 typed["conditions"].append({**rule, **stamp})
                 mapped = True
@@ -228,7 +271,7 @@ def is_supported_rejection_rule(rule: Any) -> bool:
     action = rule.get("action")
     if not isinstance(condition, str) or not isinstance(action, str):
         return False
-    if _REJECT_REGION_RE.fullmatch(condition) is None:
+    if _REJECT_REGION_RE.fullmatch(condition.strip()) is None and _REJECT_FALLBACK_RE.fullmatch(condition.strip()) is None:
         return False
     return bool(re.search(r"\b(reject|unsupported|unroutable)\b", action, re.IGNORECASE))
 
@@ -279,7 +322,10 @@ def evidence_coverage_gaps(spec: dict[str, Any]) -> list[str]:
     string_rules = [rule for rule in spec.get("routing_rules", []) or [] if isinstance(rule, dict) and "condition" in rule]
     for rule in string_rules:
         parsed = parse_routing_rule(rule)
-        if parsed and (parsed[0].casefold() not in evidence_text or parsed[1].casefold() not in evidence_text):
+        def supported_term(value: str) -> bool:
+            terms = _REGION_EVIDENCE_ALIASES.get(value.casefold(), (value.casefold(),))
+            return any(term in evidence_text for term in terms)
+        if parsed and (not supported_term(parsed[0]) or not supported_term(parsed[1])):
             gaps.append(f"Evidence must support the {parsed[0]} routing rule.")
     if string_rules and not re.search(r"unsupported|unroutable|reject|no approved route|other region|without contacting|do not contact", evidence_text):
         gaps.append("Evidence must cover rejection of unsupported regions before CRM contact.")
