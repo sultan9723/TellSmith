@@ -6,7 +6,7 @@ from app.text_analysis import TextAnalysisInput, _source_segments, analyze_text
 
 
 def settings(**overrides):
-    values = {"gemini_api_key": "test-key", "gemini_model": "gemini-2.5-flash"}
+    values = {"gemini_api_key": "test-key", "gemini_model": "gemini-flash-latest"}
     values.update(overrides)
     return Settings(**values)
 
@@ -297,7 +297,7 @@ async def test_gemini_request_uses_server_key_header_and_gemini_endpoint(monkeyp
 
     monkeypatch.setattr("app.text_analysis.httpx.AsyncClient", CaptureClient)
     await analyze_text(settings(gemini_api_key="server-only-test-key"), TextAnalysisInput(source_text="A requirement."))
-    assert CaptureClient.request_path == "/models/gemini-2.5-flash:generateContent"
+    assert CaptureClient.request_path == "/models/gemini-flash-latest:generateContent"
     assert CaptureClient.request_headers["x-goog-api-key"] == "server-only-test-key"
     assert "Authorization" not in CaptureClient.request_headers
 
