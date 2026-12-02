@@ -22,3 +22,4 @@ services/agent/models/
 
 # Local, never-committed archive (old verification logs, scratch)
 .local/
+.worktrees/
