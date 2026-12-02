@@ -502,9 +502,15 @@ async def process_run(run_id: uuid.UUID, owner: str | None = None, analyzer=None
         return
     attempt = run.attempts
     try:
-        if run.deadline_at and utcnow() >= run.deadline_at:
+        analysis_input = TextAnalysisInput.model_validate(run.request_payload)
+        deadline_at = run.deadline_at
+        # End the read transaction before the provider call. Otherwise the
+        # connection stays "idle in transaction" for the whole Groq request,
+        # holding any locks taken earlier and blocking other workers.
+        db.rollback()
+        if deadline_at and utcnow() >= deadline_at:
             raise HTTPException(status_code=504, detail="Text analysis deadline exceeded")
-        result = await analyzer(get_settings(), TextAnalysisInput.model_validate(run.request_payload))
+        result = await analyzer(get_settings(), analysis_input)
         result_payload = result.model_dump(mode="json") if hasattr(result, "model_dump") else result
         try:
             now = utcnow()
