@@ -28,11 +28,13 @@ export function BuildPreviewColumn({ scope, selectedBuildItems, build, previewRu
   const compileable = approved.filter(item => {
     const config = item.configuration ?? {};
     const trigger = config.trigger && typeof config.trigger === "object" && !Array.isArray(config.trigger) && Object.keys(config.trigger as Record<string, unknown>).length > 0;
-    const hasMapping = Array.isArray(config.field_mappings) && config.field_mappings.length > 0;
+    const hasSystems = Array.isArray(config.systems) && config.systems.length > 0;
+    const hasFields = Array.isArray(config.required_fields) && config.required_fields.length > 0;
     const hasRouting = Array.isArray(config.routing_rules) && config.routing_rules.length > 0;
     const hasAction = Array.isArray(config.actions) && config.actions.length > 0;
+    const hasFailureBehavior = typeof config.failure_behavior === "string" && config.failure_behavior.trim().length > 0;
     const unresolved = Array.isArray(config.missing_details) && config.missing_details.length > 0;
-    return !unresolved && Boolean(trigger || hasMapping || hasRouting || hasAction);
+    return !unresolved && Boolean(trigger && hasSystems && hasFields && hasRouting && hasAction && hasFailureBehavior);
   });
   const readyCount = compileable.length;
   const hasLegacySelection = approved.length === 0 && selectedLocked.length > 0;
