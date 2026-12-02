@@ -264,3 +264,73 @@ def test_generated_workflow_comes_from_the_compiled_spec():
     code = next(node["parameters"]["jsCode"] for node in workflow["nodes"] if node["name"] == "Validate required fields")
     for field in ("name", "email", "region"):
         assert field in code
+
+
+def _prose_action_spec():
+    """A spec shaped the way extraction actually writes one.
+
+    The model describes each step rather than filling in an HTTP verb, and it is
+    forbidden from inventing endpoints, so system URLs come back null.
+    """
+    return {
+        "name": "Inbound Lead Intake and Routing",
+        "trigger": {"type": "webhook", "event": "inbound_lead"},
+        "systems": [{"name": "Website Form", "kind": "source", "url": None},
+                    {"name": "Queue System", "kind": "queue", "url": None},
+                    {"name": "CRM", "kind": "crm", "url": None}],
+        "required_fields": ["name", "email", "region"],
+        "field_mappings": [{"source": "region", "target": "region"}],
+        "routing_rules": [{"condition": 'region == "NA"', "action": "route to north-america"}],
+        "actions": [{"type": "validate", "method": "check required fields present", "system": "intake"},
+                    {"type": "route", "method": "enqueue by region", "system": "queue"},
+                    {"type": "create", "method": "POST lead with receipt capture", "system": "CRM"}],
+        "failure_behavior": "Record the CRM failure and stop.",
+        "missing_details": [],
+        "evidence": [{"excerpt": "NA leads go to north-america; reject any unsupported region.", "source_id": None}],
+    }
+
+
+def test_post_is_recognised_when_it_leads_a_described_action():
+    spec = _prose_action_spec()
+    resolved = resolve_action_endpoint(spec, spec["actions"][2])
+    assert resolved is not None, "the CRM action is one word away from resolving"
+    _system, action = resolved
+    assert action["method"] == "POST"
+    # The destination is the server's, never the model's: the system URL was null.
+    assert action["url"] == "http://mock-crm:8080/v1/updates"
+
+
+def test_a_described_action_that_refuses_to_post_is_not_treated_as_a_post():
+    """Only a leading POST counts, so prose that mentions it in passing cannot match."""
+    spec = _prose_action_spec()
+    for method in ("do not POST to the CRM", "POSTing the lead later", "enqueue by region"):
+        assert resolve_action_endpoint(spec, {**spec["actions"][2], "method": method}) is None, method
+
+
+def test_export_uses_the_first_action_that_resolves_not_the_first_action():
+    """next() over the raw results returned None whenever actions[0] did not
+    resolve, so a spec whose real POST came third was refused."""
+    spec = _prose_action_spec()
+    assert not validate_spec(spec)
+    workflow = n8n_workflow(spec, None, {"tellsmith_build_id": "prose"})
+    crm = next(node for node in workflow["nodes"] if node["name"] == "Update mock CRM")
+    assert crm["parameters"]["url"] == "http://mock-crm:8080/v1/updates"
+    assert crm["parameters"]["method"] == "POST"
+
+
+def test_an_unresolvable_action_says_which_check_it_failed():
+    """The bare sentence told the engineer nothing about what to change."""
+    spec = _prose_action_spec()
+    spec["actions"] = [{"type": "notify", "method": "tell the rep", "system": "Pager"},
+                       {"type": "route", "method": "enqueue by region", "system": "Queue System"}]
+    problems = [item for item in validate_spec(spec) if "HTTP POST action" in item]
+    assert len(problems) == 1
+    detail = problems[0]
+    # Each action gets the first check it actually failed, not a generic line.
+    assert "'Pager'" in detail and "Website Form" in detail, detail       # unknown system, with the known names
+    assert "'Queue System', which has no URL" in detail, detail           # known system, no endpoint
+
+    # And when the system does resolve, the method is named.
+    spec["actions"] = [{"type": "create", "method": "enqueue by region", "system": "CRM"}]
+    detail = next(item for item in validate_spec(spec) if "HTTP POST action" in item)
+    assert "'enqueue by region'" in detail and "rather than POST" in detail, detail
