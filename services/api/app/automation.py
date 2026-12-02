@@ -15,7 +15,7 @@ REQUIRED_SPEC_KEYS = ("trigger", "required_fields", "routing_rules", "actions", 
 _CONDITION_RE = re.compile(r'^\s*([A-Za-z_][A-Za-z0-9_]*)\s*==\s*["\']([^"\']+)["\']\s*$')
 _ROUTE_ACTION_RE = re.compile(r"^\s*route\s+to\s+(.+?)\s*$", re.IGNORECASE)
 _REJECT_REGION_RE = re.compile(
-    r'''region\s+not\s+in\s*\[\s*["'][^"']+["'](?:\s*,\s*["'][^"']+["'])*\s*\]\s*$''',
+    r'''region\s+not\s+in\s*[\[(]\s*["'][^"']+["'](?:\s*,\s*["'][^"']+["'])*\s*[\])]\s*$''',
     re.IGNORECASE,
 )
 _REJECT_FALLBACK_RE = re.compile(
@@ -28,6 +28,7 @@ _REGION_EVIDENCE_ALIASES = {
     "eu": ("eu", "europe", "european"),
     "emea": ("emea", "europe", "european"),
 }
+SYNTHETIC_MOCK_CRM_ENDPOINT = "http://mock-crm:8080/v1/updates"
 
 
 def synthetic_validation_cases(spec: dict[str, Any]) -> list[tuple[str, dict[str, Any], bool]]:
@@ -283,7 +284,11 @@ def resolve_action_endpoint(spec: dict[str, Any], action: Any) -> tuple[dict[str
     if system is None:
         return None
     url = system.get("url")
+    if (not isinstance(url, str) or not url.strip()) and str(system.get("name", "")).casefold() in {"crm", "mock-crm"}:
+        url = SYNTHETIC_MOCK_CRM_ENDPOINT
     method = action.get("method")
+    if isinstance(method, str) and method.casefold() in {"createlead", "create_lead"} and str(action.get("type", "")).casefold() in {"post", "http_post"}:
+        method = "POST"
     if not isinstance(url, str) or not url.strip() or not isinstance(method, str) or method.upper() != "POST":
         return None
     return system, {**action, "method": method.upper(), "url": url.strip()}
