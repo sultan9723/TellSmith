@@ -2,6 +2,7 @@
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import random
 import socket
@@ -22,6 +23,8 @@ LEASE_SECONDS = 90
 POLL_SECONDS = 1.0
 DEADLINE_SECONDS = 120
 BUILD_LEASE_SECONDS = 180
+
+logger = logging.getLogger("tellsmith.worker")
 
 
 def build_scope_is_current(db: Session, build: AutomationBuild) -> bool:
@@ -493,6 +496,7 @@ async def process_run(run_id: uuid.UUID, owner: str | None = None, analyzer=None
     db = db or SessionLocal()
     run = _claim(run_id, owner, db)
     if not run:
+        logger.info("run %s not claimed (not queued, leased by another worker, or cooling down)", run_id)
         if owns_session:
             db.close()
         return
@@ -512,11 +516,13 @@ async def process_run(run_id: uuid.UUID, owner: str | None = None, analyzer=None
                     TextAnalysisRun.attempts == attempt,
                 ).with_for_update())
                 if not current or not current.lease_expires_at or current.lease_expires_at <= now or not current.deadline_at or current.deadline_at <= now:
+                    logger.warning("run %s result discarded: lease or deadline expired before save", run.id)
                     db.rollback()
                     return
                 session = db.get(LiveSession, current.live_session_id)
                 state = db.scalar(select(ScopeExtractionState).where(ScopeExtractionState.session_id == current.live_session_id).with_for_update())
                 if not session or not state or state.active_run_id != current.id:
+                    logger.warning("run %s result discarded: session or extraction state no longer points at this run", run.id)
                     db.rollback()
                     return
                 line_ids = current.request_payload.get("scope_line_ids", [])
@@ -553,7 +559,9 @@ async def process_run(run_id: uuid.UUID, owner: str | None = None, analyzer=None
                          lease_owner=None, lease_expires_at=None, error_code=None, error_message=None)).rowcount
             db.commit()
             if not updated:
+                logger.warning("run %s finished but lost its lease; result not saved", run.id)
                 return
+            logger.info("run %s succeeded (attempt %s)", run.id, attempt)
             if run.run_kind == "scope":
                 enqueue_scope_work(db, session_id=run.live_session_id, actor_id=run.requested_by_user_id)
         finally:
@@ -561,6 +569,7 @@ async def process_run(run_id: uuid.UUID, owner: str | None = None, analyzer=None
                 db.close()
     except Exception as exc:
         code, message, retryable, retry_after = _failure(exc)
+        logger.warning("run %s attempt %s failed: %s (retryable=%s)", run.id, attempt, code, retryable)
         try:
             current = db.scalar(select(TextAnalysisRun).where(TextAnalysisRun.id == run.id).with_for_update().execution_options(populate_existing=True))
             if not current or current.status != "running" or current.lease_owner != owner or current.attempts != attempt:
@@ -691,6 +700,7 @@ def recover_scope_materialization() -> int:
 
 async def worker_loop() -> None:
     owner = f"{socket.gethostname()}-{os.getpid()}"
+    logger.info("worker %s started; polling for queued builds and analysis runs", owner)
     while True:
         recover_stale_runs()
         recover_stale_builds()
@@ -715,12 +725,19 @@ async def worker_loop() -> None:
         finally:
             db.close()
         if build:
+            logger.info("claiming build %s", build)
             await process_automation_build(build, owner)
         elif run:
+            logger.info("claiming analysis run %s", run)
             await process_run(run, owner)
         else:
             await asyncio.sleep(POLL_SECONDS)
 
 
 if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    _probe = SessionLocal()
+    _url = _probe.bind.url
+    _probe.close()
+    logger.info("worker database: host=%s database=%s", _url.host, _url.database)
     asyncio.run(worker_loop())
