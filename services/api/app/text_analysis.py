@@ -395,7 +395,14 @@ async def _request_completion(settings: Settings, source_text: str, source_id: s
             "messages": [{"role": "system", "content": prompt}, {"role": "user", "content": user_content}],
             "temperature": 0.1,
             "max_tokens": 6000,
-            "response_format": {"type": "json_object"},
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "tellsmith_text_analysis",
+                    "strict": True,
+                    "schema": GEMINI_RESPONSE_SCHEMA,
+                },
+            },
         }
     async with httpx.AsyncClient(base_url=base_url, timeout=timeout) as client:
         for attempt in range(2):
@@ -455,33 +462,43 @@ async def _request_completion(settings: Settings, source_text: str, source_id: s
                 return json.loads(text)
             except (ValueError, KeyError, IndexError, TypeError) as exc:
                 logger.warning("analysis_validation stage=response_parsing type=%s", type(exc).__name__)
+                if provider == "openrouter" and attempt == 0:
+                    logger.warning("analysis_validation stage=response_parsing_retry type=%s", type(exc).__name__)
+                    continue
                 raise HTTPException(status_code=502, detail=f"{provider_label} returned malformed analysis output (response shape)") from exc
     raise HTTPException(status_code=503, detail=f"{provider_label} text analysis is unavailable")
 
 
 async def analyze_text(settings: Settings, data: TextAnalysisInput) -> TextAnalysisOutput:
-    raw = await _request_completion(settings, data.source_text, data.source_id)
-    try:
-        raw = _resolve_evidence_references(raw, data.source_text, data.source_id)
-    except HTTPException as exc:
-        logger.warning("analysis_validation stage=reference detail=%s", exc.detail)
-        raise
-    try:
-        result = TextAnalysisOutput.model_validate(raw)
-    except Exception as exc:
-        fields = []
-        if hasattr(exc, "errors"):
-            for error in exc.errors():
-                location = ".".join(str(part) for part in error.get("loc", ()))
-                if location and location not in fields:
-                    fields.append(location)
-                logger.warning("analysis_validation stage=schema field=%s type=%s", location, error.get("type", "unknown"))
-        suffix = f"; fields: {', '.join(fields[:8])}" if fields else ""
-        raise HTTPException(status_code=502, detail=f"Gemini returned an invalid analysis structure{suffix}") from exc
-    try:
-        _validate_evidence(result, data.source_text, data.source_id)
-    except HTTPException as exc:
-        logger.warning("analysis_validation stage=evidence detail=%s", exc.detail)
-        raise
-    _validate_semantic_support(result)
-    return _normalize_semantics(result)
+    provider = settings.text_analysis_provider.lower().strip()
+    provider_label = "OpenRouter" if provider == "openrouter" else "Gemini" if provider == "gemini" else provider
+    for attempt in range(2 if provider == "openrouter" else 1):
+        raw = await _request_completion(settings, data.source_text, data.source_id)
+        try:
+            raw = _resolve_evidence_references(raw, data.source_text, data.source_id)
+        except HTTPException as exc:
+            logger.warning("analysis_validation stage=reference detail=%s", exc.detail)
+            raise
+        try:
+            result = TextAnalysisOutput.model_validate(raw)
+        except Exception as exc:
+            fields = []
+            if hasattr(exc, "errors"):
+                for error in exc.errors():
+                    location = ".".join(str(part) for part in error.get("loc", ()))
+                    if location and location not in fields:
+                        fields.append(location)
+                    logger.warning("analysis_validation stage=schema field=%s type=%s", location, error.get("type", "unknown"))
+            suffix = f"; fields: {', '.join(fields[:8])}" if fields else ""
+            if provider == "openrouter" and attempt == 0:
+                logger.warning("analysis_validation stage=schema_retry type=%s", type(exc).__name__)
+                continue
+            raise HTTPException(status_code=502, detail=f"{provider_label} returned an invalid analysis structure{suffix}") from exc
+        try:
+            _validate_evidence(result, data.source_text, data.source_id)
+        except HTTPException as exc:
+            logger.warning("analysis_validation stage=evidence detail=%s", exc.detail)
+            raise
+        _validate_semantic_support(result)
+        return _normalize_semantics(result)
+    raise HTTPException(status_code=502, detail=f"{provider_label} returned an invalid analysis structure")

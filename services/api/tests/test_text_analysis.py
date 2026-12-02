@@ -362,8 +362,34 @@ async def test_openrouter_request_uses_openai_compatible_contract(monkeypatch):
     assert CaptureClient.request_path == "/chat/completions"
     assert CaptureClient.request_headers["Authorization"] == "Bearer openrouter-test-key"
     assert CaptureClient.request_json["model"] == "openai/gpt-oss-120b:free"
-    assert CaptureClient.request_json["response_format"] == {"type": "json_object"}
+    assert CaptureClient.request_json["response_format"]["type"] == "json_schema"
+    assert CaptureClient.request_json["response_format"]["json_schema"]["schema"]
     assert CaptureClient.request_json["messages"][0]["role"] == "system"
+
+
+@pytest.mark.anyio
+async def test_openrouter_retries_once_after_schema_parse_failure(monkeypatch, caplog):
+    class RetryClient(FakeClient):
+        calls_total = 0
+        responses = [
+            FakeResponse(200, {"choices": [{"message": {"content": '{"requirements": {}}'}}]}),
+            FakeResponse(200, {"choices": [{"message": {"content": '{"requirements": [], "decisions": []}'}}]}),
+        ]
+
+        async def post(self, *args, **kwargs):
+            response = self.responses[min(RetryClient.calls_total, len(self.responses) - 1)]
+            RetryClient.calls_total += 1
+            return response
+
+    monkeypatch.setattr("app.text_analysis.httpx.AsyncClient", RetryClient)
+    result = await analyze_text(
+        settings(text_analysis_provider="openrouter", openrouter_api_key="openrouter-test-key", openrouter_model="openai/gpt-oss-120b:free"),
+        TextAnalysisInput(source_text="A requirement."),
+    )
+    assert result.requirements == []
+    assert RetryClient.calls_total == 2
+    assert "stage=schema_retry" in caplog.text
+    assert '{"requirements": {}}' not in caplog.text
 
 
 @pytest.mark.anyio
