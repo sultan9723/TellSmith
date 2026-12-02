@@ -8,9 +8,14 @@ from app.text_analysis import TextAnalysisInput, _source_segments, analyze_text
 
 
 def settings(**overrides):
-    values = {"gemini_api_key": "test-key", "gemini_model": "gemini-flash-latest"}
+    values = {"text_analysis_provider": "gemini", "gemini_api_key": "test-key", "gemini_model": "gemini-flash-latest"}
     values.update(overrides)
     return Settings(**values)
+
+
+def test_text_analysis_defaults_to_openrouter():
+    assert Settings.model_fields["text_analysis_provider"].default == "openrouter"
+    assert Settings.model_fields["openrouter_model"].default == "openai/gpt-oss-120b:free"
 
 
 @pytest.mark.anyio
@@ -331,6 +336,34 @@ async def test_gemini_client_uses_v1beta_base_url(monkeypatch):
     monkeypatch.setattr("app.text_analysis.httpx.AsyncClient", CaptureClient)
     await analyze_text(settings(), TextAnalysisInput(source_text="A requirement."))
     assert CaptureClient.base_url == "https://generativelanguage.googleapis.com/v1beta"
+
+
+@pytest.mark.anyio
+async def test_openrouter_request_uses_openai_compatible_contract(monkeypatch):
+    class CaptureClient(FakeClient):
+        base_url = None
+        request_path = None
+        request_headers = None
+        request_json = None
+
+        def __init__(self, *args, **kwargs):
+            CaptureClient.base_url = kwargs["base_url"]
+            super().__init__(*args, **kwargs)
+
+        async def post(self, path, *args, **kwargs):
+            CaptureClient.request_path = path
+            CaptureClient.request_headers = kwargs["headers"]
+            CaptureClient.request_json = kwargs["json"]
+            return FakeResponse(200, {"choices": [{"message": {"content": '{"requirements": [], "decisions": []}'}}]})
+
+    monkeypatch.setattr("app.text_analysis.httpx.AsyncClient", CaptureClient)
+    await analyze_text(settings(text_analysis_provider="openrouter", openrouter_api_key="openrouter-test-key"), TextAnalysisInput(source_text="A requirement."))
+    assert CaptureClient.base_url == "https://openrouter.ai/api/v1"
+    assert CaptureClient.request_path == "/chat/completions"
+    assert CaptureClient.request_headers["Authorization"] == "Bearer openrouter-test-key"
+    assert CaptureClient.request_json["model"] == "openai/gpt-oss-120b:free"
+    assert CaptureClient.request_json["response_format"] == {"type": "json_object"}
+    assert CaptureClient.request_json["messages"][0]["role"] == "system"
 
 
 @pytest.mark.anyio

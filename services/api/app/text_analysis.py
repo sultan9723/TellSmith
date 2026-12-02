@@ -330,8 +330,27 @@ def _normalize_semantics(result: TextAnalysisOutput) -> TextAnalysisOutput:
 
 
 async def _request_completion(settings: Settings, source_text: str, source_id: str | None) -> dict[str, Any]:
-    if not settings.gemini_api_key:
-        raise HTTPException(status_code=503, detail="Gemini text analysis is not configured")
+    provider = settings.text_analysis_provider.lower().strip()
+    if provider == "gemini":
+        api_key = settings.gemini_api_key
+        model = settings.gemini_model
+        base_url = "https://generativelanguage.googleapis.com/v1beta"
+        endpoint = f"/models/{model}:generateContent"
+        timeout = settings.gemini_timeout_seconds
+        headers = {"x-goog-api-key": api_key or "", "Content-Type": "application/json"}
+        provider_label = "Gemini"
+    elif provider == "openrouter":
+        api_key = settings.openrouter_api_key
+        model = settings.openrouter_model
+        base_url = "https://openrouter.ai/api/v1"
+        endpoint = "/chat/completions"
+        timeout = settings.openrouter_timeout_seconds
+        headers = {"Authorization": f"Bearer {api_key or ''}", "Content-Type": "application/json"}
+        provider_label = "OpenRouter"
+    else:
+        raise HTTPException(status_code=503, detail=f"Unsupported text analysis provider: {provider}")
+    if not api_key:
+        raise HTTPException(status_code=503, detail=f"{provider_label} text analysis is not configured")
     segments = _source_segments(source_text)
     example_segment = next(iter(segments), "seg-000000-001")
     shape = {
@@ -358,22 +377,31 @@ async def _request_completion(settings: Settings, source_text: str, source_id: s
         "\nReturn this JSON shape exactly:\n" + json.dumps(shape) +
         "\nSource segment catalogue (the only valid evidence references):\n" + catalogue
     )
-    payload = {
-        "systemInstruction": {"parts": [{"text": prompt}]},
-        "contents": [{"role": "user", "parts": [{"text": f"Source ID: {source_id or '(none)'}\n<source>\n{source_text}\n</source>\n<segment_catalogue>\n{catalogue}\n</segment_catalogue>"}]}],
-        "generationConfig": {
+    user_content = f"Source ID: {source_id or '(none)'}\n<source>\n{source_text}\n</source>\n<segment_catalogue>\n{catalogue}\n</segment_catalogue>"
+    if provider == "gemini":
+        payload = {
+            "systemInstruction": {"parts": [{"text": prompt}]},
+            "contents": [{"role": "user", "parts": [{"text": user_content}]}],
+            "generationConfig": {
+                "temperature": 0.1,
+                "maxOutputTokens": 6000,
+                "responseMimeType": "application/json",
+                "responseJsonSchema": GEMINI_RESPONSE_SCHEMA,
+            },
+        }
+    else:
+        payload = {
+            "model": model,
+            "messages": [{"role": "system", "content": prompt}, {"role": "user", "content": user_content}],
             "temperature": 0.1,
-            "maxOutputTokens": 6000,
-            "responseMimeType": "application/json",
-            "responseJsonSchema": GEMINI_RESPONSE_SCHEMA,
-        },
-    }
-    headers = {"x-goog-api-key": settings.gemini_api_key, "Content-Type": "application/json"}
-    async with httpx.AsyncClient(base_url="https://generativelanguage.googleapis.com/v1beta", timeout=settings.gemini_timeout_seconds) as client:
+            "max_tokens": 6000,
+            "response_format": {"type": "json_object"},
+        }
+    async with httpx.AsyncClient(base_url=base_url, timeout=timeout) as client:
         for attempt in range(2):
             try:
-                response = await client.post(f"/models/{settings.gemini_model}:generateContent", headers=headers, json=payload)
-                logger.info("analysis_provider provider=gemini status=%d prompt=%s schema=%s", response.status_code, PROMPT_VERSION, SCHEMA_VERSION)
+                response = await client.post(endpoint, headers=headers, json=payload)
+                logger.info("analysis_provider provider=%s status=%d prompt=%s schema=%s", provider, response.status_code, PROMPT_VERSION, SCHEMA_VERSION)
                 if response.status_code != 200:
                     logger.warning(
                         "analysis_provider_non_200 status=%d body=%s",
@@ -384,12 +412,12 @@ async def _request_completion(settings: Settings, source_text: str, source_id: s
                 logger.warning("analysis_provider_connection type=%s", type(exc).__name__)
                 if attempt == 0:
                     continue
-                raise HTTPException(status_code=504, detail="Gemini text analysis timed out") from exc
+                raise HTTPException(status_code=504, detail=f"{provider_label} text analysis timed out") from exc
             except httpx.HTTPError as exc:
                 logger.warning("analysis_provider_connection type=%s", type(exc).__name__)
                 if attempt == 0:
                     continue
-                raise HTTPException(status_code=503, detail="Gemini text analysis is unavailable") from exc
+                raise HTTPException(status_code=503, detail=f"{provider_label} text analysis is unavailable") from exc
             if response.status_code == 429:
                 if attempt == 0:
                     try:
@@ -398,13 +426,13 @@ async def _request_completion(settings: Settings, source_text: str, source_id: s
                         delay = 1.0
                     await asyncio.sleep(max(0.0, delay))
                     continue
-                raise HTTPException(status_code=429, detail="Gemini rate limit reached; retry later", headers={"Retry-After": response.headers.get("Retry-After", "2")})
+                raise HTTPException(status_code=429, detail=f"{provider_label} rate limit reached; retry later", headers={"Retry-After": response.headers.get("Retry-After", "2")})
             if response.status_code in {401, 403}:
-                raise HTTPException(status_code=502, detail="Gemini rejected the configured credentials")
+                raise HTTPException(status_code=502, detail=f"{provider_label} rejected the configured credentials")
             if response.status_code >= 500:
                 if attempt == 0:
                     continue
-                raise HTTPException(status_code=503, detail="Gemini text analysis is unavailable")
+                raise HTTPException(status_code=503, detail=f"{provider_label} text analysis is unavailable")
             if response.status_code >= 400:
                 provider_code = None
                 try:
@@ -417,15 +445,18 @@ async def _request_completion(settings: Settings, source_text: str, source_id: s
                     pass
                 suffix = f"; provider code {provider_code}" if provider_code else ""
                 logger.warning("analysis_provider_rejected status=%d code=%s", response.status_code, provider_code or "unspecified")
-                raise HTTPException(status_code=502, detail=f"Gemini request rejected (HTTP {response.status_code}{suffix})")
+                raise HTTPException(status_code=502, detail=f"{provider_label} request rejected (HTTP {response.status_code}{suffix})")
             try:
                 body = response.json()
-                text = body["candidates"][0]["content"]["parts"][0]["text"]
+                if provider == "gemini":
+                    text = body["candidates"][0]["content"]["parts"][0]["text"]
+                else:
+                    text = body["choices"][0]["message"]["content"]
                 return json.loads(text)
             except (ValueError, KeyError, IndexError, TypeError) as exc:
                 logger.warning("analysis_validation stage=response_parsing type=%s", type(exc).__name__)
-                raise HTTPException(status_code=502, detail="Gemini returned malformed analysis output (response shape)") from exc
-    raise HTTPException(status_code=503, detail="Gemini text analysis is unavailable")
+                raise HTTPException(status_code=502, detail=f"{provider_label} returned malformed analysis output (response shape)") from exc
+    raise HTTPException(status_code=503, detail=f"{provider_label} text analysis is unavailable")
 
 
 async def analyze_text(settings: Settings, data: TextAnalysisInput) -> TextAnalysisOutput:
