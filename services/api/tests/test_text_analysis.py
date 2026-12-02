@@ -303,6 +303,23 @@ async def test_gemini_request_uses_server_key_header_and_gemini_endpoint(monkeyp
 
 
 @pytest.mark.anyio
+async def test_gemini_client_uses_v1beta_base_url(monkeypatch):
+    class CaptureClient(FakeClient):
+        base_url = None
+
+        def __init__(self, *args, **kwargs):
+            CaptureClient.base_url = kwargs["base_url"]
+            super().__init__(*args, **kwargs)
+
+        async def post(self, *args, **kwargs):
+            return FakeResponse(200, {"candidates": [{"content": {"parts": [{"text": '{"requirements": [], "decisions": []}'}]}}]})
+
+    monkeypatch.setattr("app.text_analysis.httpx.AsyncClient", CaptureClient)
+    await analyze_text(settings(), TextAnalysisInput(source_text="A requirement."))
+    assert CaptureClient.base_url == "https://generativelanguage.googleapis.com/v1beta"
+
+
+@pytest.mark.anyio
 async def test_provider_http_rejection_preserves_safe_status_and_code(monkeypatch):
     FakeClient.responses = [FakeResponse(400, {"error": {"code": "model_not_found", "message": "sensitive provider detail"}})]
     monkeypatch.setattr("app.text_analysis.httpx.AsyncClient", FakeClient)
