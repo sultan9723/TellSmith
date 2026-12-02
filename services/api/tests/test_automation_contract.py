@@ -334,3 +334,85 @@ def test_an_unresolvable_action_says_which_check_it_failed():
     spec["actions"] = [{"type": "create", "method": "enqueue by region", "system": "CRM"}]
     detail = next(item for item in validate_spec(spec) if "HTTP POST action" in item)
     assert "'enqueue by region'" in detail and "rather than POST" in detail, detail
+
+
+def _session_as_extracted():
+    """One structured spec plus the prose requirements restating the same rules.
+
+    This is what extraction actually emits for a discovery call, and what
+    session ccb365b5 contained.
+    """
+    return [
+        {"id": "scope-spec", "title": "Inbound Lead Intake and Routing", "body": "Structured specification.",
+         "evidence": [{"line_id": "demo-011", "excerpt": "North America goes to the north-america queue."}],
+         "configuration": {
+             "name": "Inbound Lead Intake and Routing",
+             "trigger": {"type": "http", "event": "website form submission"},
+             "systems": [{"name": "CRM", "kind": "crm", "url": None}],
+             "required_fields": ["name", "email", "region"],
+             "field_mappings": [{"source": "priority", "target": "priority"}],
+             "routing_rules": [{"condition": "region == 'North America'", "action": "route to north-america queue"},
+                               {"condition": "region == 'Europe'", "action": "route to eu queue"},
+                               {"condition": "region not in ('North America', 'Europe')", "action": "reject lead"}],
+             "actions": [{"type": "create", "method": "POST lead with receipt capture", "system": "CRM"}],
+             "failure_behavior": "Record the CRM failure and stop.", "missing_details": [],
+             "evidence": [{"excerpt": "North America goes to the north-america queue, Europe goes to the eu queue; reject any other region."}]}},
+        {"id": "scope-fields", "title": "Required lead fields", "configuration": {},
+         "evidence": [{"line_id": "demo-007", "excerpt": "Name, email, and region."}],
+         "body": ("A lead must contain name, email, and region before it is accepted; any lead missing one or "
+                  "more of these fields is rejected at intake with a response indicating which fields are missing.")},
+        {"id": "scope-routing", "title": "Region-based queue routing", "configuration": {},
+         "evidence": [{"line_id": "demo-011", "excerpt": "North America goes to the north-america queue."}],
+         "body": ('When a lead passes validation, it is routed to a queue based on its region value: region '
+                  '"North America" goes to the north-america queue, region "Europe" goes to the eu queue; any '
+                  'other region value causes the lead to be rejected and not queued.')},
+    ]
+
+
+def test_prose_requirements_are_credited_to_the_steps_they_restate():
+    """They were reported "not automatable" although the build already covers them."""
+    spec, missing = compile_approved_scope(_session_as_extracted())
+    assert missing == [], missing
+    assert spec["unmapped"] == [], "neither requirement is unmapped once it is credited"
+
+    required = {field["name"]: field["source_scope_item_ids"] for field in spec["fields"] if field.get("required")}
+    assert set(required) == {"name", "email", "region"}
+    for name, sources in required.items():
+        assert "scope-fields" in sources, name
+        assert "scope-routing" not in sources, f"routing does not describe the {name} check"
+
+    for condition in spec["conditions"]:
+        assert "scope-routing" in condition["source_scope_item_ids"], condition
+        assert "scope-fields" not in condition["source_scope_item_ids"], condition
+
+
+def test_crediting_one_element_does_not_credit_its_siblings():
+    """Every element owned the same two list objects, so one append hit them all."""
+    spec, _ = compile_approved_scope(_session_as_extracted())
+    optional = [field for field in spec["fields"] if not field.get("required")]
+    assert optional, "the priority mapping should still be present"
+    for field in optional:
+        # priority is named by neither prose requirement, so it keeps one source.
+        assert field["source_scope_item_ids"] == ["scope-spec"], field
+    assert spec["trigger"][0]["source_scope_item_ids"] == ["scope-spec"]
+    assert spec["actions"][0]["source_scope_item_ids"] == ["scope-spec"]
+
+
+def test_a_requirement_that_restates_nothing_is_still_reported():
+    """Attribution must not quietly absorb requirements the build does not cover."""
+    items = _session_as_extracted()
+    items.append({"id": "scope-sla", "title": "Same-morning response", "configuration": {}, "evidence": [],
+                  "body": "Every lead must receive a reply the same morning it arrives."})
+    spec, _ = compile_approved_scope(items)
+    assert [entry["title"] for entry in spec["unmapped"]] == ["Same-morning response"]
+
+
+def test_crediting_adds_provenance_without_changing_the_workflow():
+    """No step is created from prose, so the built automation is identical."""
+    with_prose = compile_approved_scope(_session_as_extracted())[0]
+    spec_only = compile_approved_scope(_session_as_extracted()[:1])[0]
+    strip = lambda spec: [{k: v for k, v in element.items() if k not in {"source_scope_item_ids", "evidence_line_ids"}}
+                          for element in spec["conditions"] + spec["fields"] + spec["actions"]]
+    assert strip(with_prose) == strip(spec_only)
+    assert with_prose["routing_rules"] == spec_only["routing_rules"]
+    assert with_prose["required_fields"] == spec_only["required_fields"]
