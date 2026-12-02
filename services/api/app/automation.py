@@ -32,7 +32,13 @@ SYNTHETIC_MOCK_CRM_ENDPOINT = "http://mock-crm:8080/v1/updates"
 
 
 def synthetic_validation_cases(spec: dict[str, Any]) -> list[tuple[str, dict[str, Any], bool]]:
-    """Return fixed synthetic cases derived from the locked required fields."""
+    """Return synthetic cases derived from the locked required fields and routes.
+
+    The CRM/error cases must reach the CRM branch before their response controls
+    are applied.  Derive the accepted value from the compiled equality rules so
+    a spec with more than one route cannot accidentally turn the unsupported
+    case into a valid lead, and keep the missing-email case otherwise complete.
+    """
     required = [str(field) for field in (spec.get("required_fields") or [])
                 if isinstance(field, str) and field]
     defaults = {"name": "Ada", "email": "ada@example.com", "region": "NA", "priority": "high"}
@@ -40,15 +46,35 @@ def synthetic_validation_cases(spec: dict[str, Any]) -> list[tuple[str, dict[str
     def base() -> dict[str, Any]:
         return {field: defaults.get(field, f"synthetic-{field}") for field in required}
 
+    equality_regions = [
+        parsed[0]
+        for rule in (spec.get("routing_rules") or [])
+        if (parsed := parse_routing_rule(rule)) is not None
+    ]
+    accepted_region = next((region for region in equality_regions if region.casefold() == "na"), None)
+    accepted_region = accepted_region or (equality_regions[0] if equality_regions else "NA")
+
     valid = base()
+    if "region" in required:
+        valid["region"] = accepted_region
     missing_email = base()
+    if "region" in required:
+        missing_email["region"] = accepted_region
     missing_email.pop("email", None)
     unsupported = base()
     if "region" in required:
-        unsupported["region"] = "EU"
+        candidates = ("APAC", "LATAM", "OTHER", "UNSUPPORTED")
+        unsupported["region"] = next(
+            candidate for candidate in candidates
+            if candidate.casefold() not in {value.casefold() for value in equality_regions}
+        )
     crm_503 = base()
+    if "region" in required:
+        crm_503["region"] = accepted_region
     crm_503["simulate_crm_failure"] = True
     unexpected_201 = base()
+    if "region" in required:
+        unexpected_201["region"] = accepted_region
     unexpected_201["simulate_crm_status"] = 201
     return [("valid_na", valid, True), ("missing_email", missing_email, False),
             ("unsupported_region", unsupported, False), ("crm_503", crm_503, False),
