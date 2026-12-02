@@ -1,3 +1,5 @@
+import json
+
 import pytest
 from fastapi import HTTPException
 
@@ -222,6 +224,7 @@ class FakeResponse:
         self.status_code = status_code
         self._body = body or {}
         self.headers = headers or {}
+        self.text = json.dumps(self._body)
 
     def json(self):
         return self._body
@@ -253,6 +256,17 @@ async def test_rate_limit_retries_once_then_surfaces_retry_after(monkeypatch):
         await analyze_text(settings(), TextAnalysisInput(source_text="A requirement."))
     assert error.value.status_code == 429
     assert error.value.headers["Retry-After"] == "3"
+
+
+@pytest.mark.anyio
+async def test_provider_503_logs_status_and_bounded_response_body(monkeypatch, caplog):
+    FakeClient.responses = [FakeResponse(503, {"error": "service unavailable"}), FakeResponse(503, {"error": "service unavailable"})]
+    monkeypatch.setattr("app.text_analysis.httpx.AsyncClient", FakeClient)
+    with pytest.raises(HTTPException) as error:
+        await analyze_text(settings(), TextAnalysisInput(source_text="A requirement."))
+    assert error.value.status_code == 503
+    assert "analysis_provider_non_200 status=503" in caplog.text
+    assert '"error": "service unavailable"' in caplog.text
 
 
 @pytest.mark.anyio

@@ -374,6 +374,12 @@ async def _request_completion(settings: Settings, source_text: str, source_id: s
             try:
                 response = await client.post(f"/models/{settings.gemini_model}:generateContent", headers=headers, json=payload)
                 logger.info("analysis_provider provider=gemini status=%d prompt=%s schema=%s", response.status_code, PROMPT_VERSION, SCHEMA_VERSION)
+                if response.status_code != 200:
+                    logger.warning(
+                        "analysis_provider_non_200 status=%d body=%s",
+                        response.status_code,
+                        response.text[:300],
+                    )
             except httpx.TimeoutException as exc:
                 logger.warning("analysis_provider_connection type=%s", type(exc).__name__)
                 if attempt == 0:
