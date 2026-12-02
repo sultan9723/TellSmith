@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 
 from app.auth import CsrfProtectedSession, CurrentSession, Db, SessionContext, require_membership
 from app.db import SessionLocal
-from app.automation import evidence_coverage_gaps, validate_spec
+from app.automation import evidence_coverage_gaps, locked_scope_spec, validate_spec
 from app.config import get_settings
 from app.media import call_media, participant_token
 from app.transcription import TOKEN_TTL_SECONDS, TranscriptionUnavailable, mint_deepgram_token
@@ -372,6 +372,16 @@ def _question_title(question: str) -> str:
     return head or "Open question"
 
 
+def _is_generic_scope_question(value: str) -> bool:
+    """Reject model filler that asks about the call rather than the product."""
+    return bool(re.search(
+        r"^\s*(?:open\s+question\s*:\s*|what\s+(?:specific\s+)?requirements?\b|"
+        r"are\s+there\s+any\s+required\s+fields\b|what\s+.*\b(?:need|needs)\s+to\s+be\s+captured\b|"
+        r"no\s+automation\s+configuration\s+to\s+compile\b)",
+        value or "", re.IGNORECASE,
+    ))
+
+
 def _automation_scope_item(db: Db, result: dict, lines: list[TranscriptLine], session: LiveSession, actor_id: uuid.UUID) -> ScopeItem | None:
     """Turn a validated provider automation_spec into one proposed scope item.
 
@@ -508,6 +518,11 @@ def _materialize_scope_result(db: Session, session: LiveSession, run: TextAnalys
         db.add(automation_item)
         created.append(automation_item)
     for question in result.get("clarification_questions", []):
+        if _is_generic_scope_question(question):
+            # Keep the extraction result honest: this is not a requirement or
+            # a concrete, evidence-backed clarification.  The run remains
+            # successful with zero materialized items when nothing is buildable.
+            continue
         dedupe = "question:" + hashlib.sha256(question.encode()).hexdigest()
         title = _question_title(question)
         exact = db.scalar(select(ScopeItem).where(ScopeItem.live_session_id == session.id, ScopeItem.dedupe_key == dedupe))
@@ -685,6 +700,15 @@ def approve_scope_item(item_id: uuid.UUID, context: CsrfProtectedSession, db: Db
         raise HTTPException(status_code=409, detail="Rejected items must be explicitly re-proposed")
     if item.status != "locked":
         raise HTTPException(status_code=409, detail="Lock this item before approving it")
+    # Approval is a build authorization, so an item must contain enough
+    # structured information for the existing compiler to map it to the
+    # supported automation shape.  Questions and call-level meta text have no
+    # such mapping and must fail explicitly rather than becoming build input.
+    configuration = item.configuration if isinstance(item.configuration, dict) else {}
+    _, compile_errors = locked_scope_spec([{"configuration": configuration}])
+    if compile_errors:
+        reason = compile_errors[0]
+        raise HTTPException(status_code=409, detail=f"Cannot approve this item: {reason}")
     item.status = "approved"
     item.approved_by_user_id = context.user.id
     item.approved_at = datetime.now(timezone.utc)
