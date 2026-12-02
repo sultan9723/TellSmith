@@ -895,7 +895,7 @@ export default function LiveWorkspace({ params }: { params: Promise<{ projectId:
                                 </ul>
                               </details>
                             )}
-                            {isEngineer && item.status === "proposed" && (
+                            {isEngineer && item.status === "proposed" && item.kind !== "question" && (
                               <div className="card-actions">
                                 <button type="button" className="btn btn-primary btn-sm" title="Approve this requirement for the build" onClick={() => void scopeAction(item, approveScopeItem)}>
                                   <IconCheck />Approve

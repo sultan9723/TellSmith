@@ -14,7 +14,20 @@ from fastapi import HTTPException
 REQUIRED_SPEC_KEYS = ("trigger", "required_fields", "routing_rules", "actions", "failure_behavior")
 _CONDITION_RE = re.compile(r'^\s*([A-Za-z_][A-Za-z0-9_]*)\s*==\s*["\']([^"\']+)["\']\s*$')
 _ROUTE_ACTION_RE = re.compile(r"^\s*route\s+to\s+(.+?)\s*$", re.IGNORECASE)
-_REJECT_REGION_RE = re.compile(r"^\s*region\s+not\s+in\s+\[\s*[\"']([^\"']+)[\"']\s*\]\s*$", re.IGNORECASE)
+# A rejection guard listing the supported regions. More than one region is the
+# normal case -- a two-region routing policy cannot name its exclusions otherwise.
+_REJECT_REGION_RE = re.compile(
+    r"""region \s+ not \s+ in \s* \[ \s*
+        ["'][^"']+["'] (?: \s*,\s* ["'][^"']+["'] )*
+        \s* ,? \s* \]""",
+    re.IGNORECASE | re.VERBOSE)
+# The same guard stated as a fallback clause rather than an exclusion list, which
+# is how a client actually says it: "any other region is rejected".
+_REJECT_FALLBACK_RE = re.compile(
+    r"""(?: any | all | every ) \s+ other \s+ regions? (?: \s+ (?:is|are) \s+ rejected )?
+      | otherwise
+      | (?: reject \s+ )? (?: any \s+ )? unsupported \s+ regions?""",
+    re.IGNORECASE | re.VERBOSE)
 _ROUTING_RULE_GAP = "Routing rules must use region equality and an explicit route destination."
 
 
@@ -221,14 +234,25 @@ def parse_routing_rule(rule: Any) -> tuple[str, str] | None:
 
 
 def is_supported_rejection_rule(rule: Any) -> bool:
-    """Recognize the bounded unsupported-region guard without evaluating text as code."""
+    """Recognize the bounded unsupported-region guard without evaluating text as code.
+
+    Two spellings of the same guard are accepted: an exclusion list naming the
+    supported regions, and a fallback clause such as "any other region is
+    rejected". Either way the action must state a rejection, so a clause whose
+    destination is anything other than a refusal stays ambiguous and is refused.
+
+    The guard never routes. It contributes no route value to the export, which
+    already appends its own reject branch, so recognizing it changes nothing
+    about the generated workflow beyond letting the build proceed.
+    """
     if not isinstance(rule, dict):
         return False
     condition = rule.get("condition")
     action = rule.get("action")
     if not isinstance(condition, str) or not isinstance(action, str):
         return False
-    if _REJECT_REGION_RE.fullmatch(condition) is None:
+    stated = condition.strip()
+    if _REJECT_REGION_RE.fullmatch(stated) is None and _REJECT_FALLBACK_RE.fullmatch(stated) is None:
         return False
     return bool(re.search(r"\b(reject|unsupported|unroutable)\b", action, re.IGNORECASE))
 
