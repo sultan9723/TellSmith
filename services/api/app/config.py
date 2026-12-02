@@ -18,11 +18,15 @@ class Settings(BaseSettings):
     livekit_token_minutes: int = Field(default=10, ge=1, le=10)
     agent_enabled: bool = False
     agent_name: str = "tellsmith-engineer"
-    # Text analysis uses Gemini. Groq remains separately configurable for the
-    # optional automation agent and is not used by app.text_analysis.
+    # Text analysis provider is selectable. Groq remains separately configurable
+    # for the optional automation agent and is not used by app.text_analysis.
+    text_analysis_provider: str = "openrouter"
     gemini_api_key: str | None = None
     gemini_model: str = "gemini-flash-latest"
     gemini_timeout_seconds: float = Field(default=20.0, ge=2.0, le=60.0)
+    openrouter_api_key: str | None = None
+    openrouter_model: str = "openai/gpt-oss-120b:free"
+    openrouter_timeout_seconds: float = Field(default=20.0, ge=2.0, le=60.0)
     groq_api_key: str | None = None
     groq_model: str = "openai/gpt-oss-120b"
     groq_timeout_seconds: float = Field(default=20.0, ge=2.0, le=60.0)
@@ -61,6 +65,10 @@ class Settings(BaseSettings):
     @property
     def livekit_configured(self) -> bool:
         return bool(self.livekit_url and self.livekit_api_key and self.livekit_api_secret)
+
+    @property
+    def text_analysis_model(self) -> str:
+        return self.gemini_model if self.text_analysis_provider.lower().strip() == "gemini" else self.openrouter_model
 
 
 @lru_cache

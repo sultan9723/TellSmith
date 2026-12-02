@@ -127,7 +127,7 @@ def enqueue_scope_work(db: Session, session_id: uuid.UUID | None = None, actor_i
             run = TextAnalysisRun(id=uuid.uuid4(), organization_id=session.organization_id, project_id=session.project_id,
                 live_session_id=session.id, requested_by_user_id=actor, idempotency_key=key,
                 request_hash=payload_hash(source_payload), request_payload=source_payload,
-                provider="gemini", model=settings.gemini_model, prompt_version="scope-extraction-v1",
+                provider=settings.text_analysis_provider, model=settings.text_analysis_model, prompt_version="scope-extraction-v1",
                 schema_version="scope-extraction-v1", run_kind="scope", status="queued", max_attempts=MAX_ATTEMPTS,
                 attempts=0, updated_at=utcnow())
             db.add(run)
