@@ -17,6 +17,46 @@ ORIGIN = "http://localhost:3000"
 PASSWORD = "correct-horse-battery-staple"
 
 
+def test_failed_scope_retry_materializes_with_stale_active_pointer(monkeypatch):
+    """Reproduce the seeded session's failed-parent pointer through the API."""
+    from fastapi import HTTPException
+
+    async def fail(*_args):
+        raise HTTPException(502, "Groq evidence semantic validation failed (requirements[0])")
+
+    async def succeed(*_args):
+        return {"requirements": [{"title": "Route inbound leads", "statement": "Route inbound leads by region.",
+                "item_kind": "requirement", "evidence": [{"excerpt": "Route inbound leads by region."}]}],
+                "decisions": [], "clarification_questions": [], "automation_spec": None}
+
+    monkeypatch.setattr("app.live_routes.analyze_text", fail)
+    monkeypatch.setattr("app.agent_routes.analyze_text", succeed)
+    with TestClient(app) as client:
+        headers, session = _account(client, "failed-scope-retry")
+        response = client.post(f"/api/v1/live-sessions/{session['id']}/transcript-lines", headers=headers,
+            json={"line_id": "retry-1", "speaker_external_participant_id": "client-1",
+                  "occurred_at": datetime.now(timezone.utc).isoformat(), "text": "Route inbound leads by region."})
+        assert response.status_code == 201
+        failed = client.post(f"/api/v1/live-sessions/{session['id']}/scope-extraction", headers=headers).json()
+        assert failed["status"] == "failed"
+        parent_id = uuid.UUID(failed["run_id"])
+        with SessionLocal() as db:
+            state = db.get(ScopeExtractionState, uuid.UUID(session["id"]))
+            state.active_run_id = parent_id  # Exact historical shape; test session only.
+            db.commit()
+        retried = client.post(f"/api/v1/text-analysis-runs/{parent_id}/retry", headers=headers)
+        assert retried.status_code == 202, retried.text
+        assert retried.json()["status"] == "succeeded", retried.text
+        items = client.get(f"/api/v1/live-sessions/{session['id']}/scope-items").json()
+        assert len(items) == 1
+        assert items[0]["status"] == "proposed"
+        with SessionLocal() as db:
+            assert db.get(TextAnalysisRun, parent_id).status == "failed"
+            state = db.get(ScopeExtractionState, uuid.UUID(session["id"]))
+            assert state.active_run_id is None
+            assert state.last_processed_line_id == "retry-1"
+
+
 def _account(client: TestClient, prefix: str):
     auth = client.post("/api/v1/auth/register", json={"email": f"{prefix}-{uuid.uuid4().hex}@example.com", "password": PASSWORD}).json()
     headers = {"Origin": ORIGIN, "X-CSRF-Token": auth["csrf_token"]}
@@ -27,7 +67,7 @@ def _account(client: TestClient, prefix: str):
 
 
 def test_scope_items_preserve_evidence_and_replay_tombstones(monkeypatch):
-    monkeypatch.setattr("app.live_routes.get_settings", lambda: Settings(livekit_url="http://livekit", livekit_api_key="key", livekit_api_secret="secret"))
+    monkeypatch.setattr("app.live_routes.get_settings", lambda: Settings(livekit_url="http://livekit", livekit_api_key="test-livekit-key", livekit_api_secret="test-only-livekit-secret-1234567890"))
     monkeypatch.setattr("app.live_routes.call_media", lambda *args, **kwargs: None)
     with TestClient(app) as client:
         headers, session = _account(client, "scope")
@@ -82,7 +122,7 @@ def test_transcript_line_is_immutable_evidence_after_first_acceptance(monkeypatc
 
 
 def test_scope_lock_requires_explicit_bound_engineer(monkeypatch):
-    monkeypatch.setattr("app.live_routes.get_settings", lambda: Settings(livekit_url="http://livekit", livekit_api_key="key", livekit_api_secret="secret"))
+    monkeypatch.setattr("app.live_routes.get_settings", lambda: Settings(livekit_url="http://livekit", livekit_api_key="test-livekit-key", livekit_api_secret="test-only-livekit-secret-1234567890"))
     monkeypatch.setattr("app.live_routes.call_media", lambda *args, **kwargs: None)
     with TestClient(app) as engineer, TestClient(app) as other:
         engineer_headers, session = _account(engineer, "engineer")

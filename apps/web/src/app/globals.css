@@ -320,6 +320,13 @@ pre.code { margin: 0; padding: 12px; border-radius: 8px; background: var(--gray-
 .step-label { font-size: 13px; line-height: 18px; font-weight: 600; }
 .step[data-state="pending"] .step-label { color: var(--gray-700); font-weight: 500; }
 .step-detail { font-size: 12px; line-height: 16px; color: var(--gray-700); }
+/* Quote a compiled step came from; the whole block jumps to the transcript line. */
+.step-quote { display: flex; flex-direction: column; gap: 2px; align-items: flex-start; width: 100%; margin-top: 4px; padding: 6px 8px; text-align: left; background: var(--gray-50); border: 0; border-left: 2px solid var(--gray-300); border-radius: 4px; cursor: pointer; }
+button.step-quote:hover { background: var(--gray-100); border-left-color: var(--accent-text); }
+button.step-quote:focus-visible { outline: 2px solid var(--accent-text); outline-offset: 1px; }
+.step-quote-text { display: block; width: 100%; font-size: 12px; font-style: italic; line-height: 1.45; color: var(--gray-700); overflow-wrap: anywhere; }
+.step-from-meta { display: flex; align-items: center; gap: 4px; margin-top: 4px; font-size: 11px; font-weight: 500; color: var(--accent-text); }
+.overflow-menu button { width: 100%; }
 .step-from { align-self: flex-start; padding: 2px 0; background: none; border: 0; border-radius: 4px; font-size: 12px; font-weight: 500; color: var(--accent-text); }
 .step-from:hover { text-decoration: underline; }
 .segmented { display: inline-flex; align-items: center; gap: 2px; padding: 2px; border-radius: 7px; background: var(--gray-100); }

@@ -19,6 +19,8 @@ def _ready_build(client: TestClient, monkeypatch):
     item = client.post(f"/api/v1/live-sessions/{session['id']}/scope-items", headers=headers,
                        json={"title": "Lead routing", "body": "Route NA leads.", "configuration": config()}).json()
     client.post(f"/api/v1/scope-items/{item['id']}/lock", headers=headers).raise_for_status()
+    # Approval is what selects a requirement for the build.
+    client.post(f"/api/v1/scope-items/{item['id']}/approve", headers=headers).raise_for_status()
     build = client.post(f"/api/v1/live-sessions/{session['id']}/automation-builds", headers=headers,
                         json={"scope_item_ids": [item["id"]]}).json()
     workflow = n8n_workflow(build["specification"], None,

@@ -23,7 +23,7 @@ test("locked configuration to build results (fixture transport, not n8n)", async
   const item = await post(`/live-sessions/${session.id}/scope-items`, { title: "NA lead solution", body: "Route NA leads; reject other regions." });
   await page.goto(`/workspace/live/${project.id}?session=${session.id}`);
   const article = page.locator(".scope-grid article").filter({ hasText: "NA lead solution" });
-  await article.getByRole("button", { name: "Edit", exact: true }).click();
+  await article.getByRole("button", { name: "Needs work", exact: true }).click();
   await page.getByLabel("Structured build configuration (JSON)").fill(JSON.stringify({
     automation_pattern: "lead_validation_routing", name: "Synthetic NA routing", trigger: { type: "webhook" },
     systems: [{ name: "mock-crm", kind: "crm", url: "http://mock-crm:8080/v1/updates" }],
@@ -35,7 +35,8 @@ test("locked configuration to build results (fixture transport, not n8n)", async
     evidence: [{ excerpt: "Route NA leads to north-america and reject unsupported regions.", source_id: "fixture" }],
   }));
   await page.getByRole("button", { name: "Save edit", exact: true }).click();
-  await article.getByRole("button", { name: "Lock scope" }).click();
+  await article.getByRole("button", { name: "Approve", exact: true }).click();
+  await page.getByRole("tab", { name: /Locked/ }).click();
   await article.getByLabel("Select for build").check();
   const submitting = page.waitForResponse(response => response.url().endsWith("/automation-builds") && response.request().method() === "POST");
   await page.getByRole("button", { name: "Build and test", exact: true }).click();
@@ -111,10 +112,11 @@ test("text to persisted approved requirement and immutable Markdown handoff", as
   await expect(page.locator("aside")).toContainText("Voice AI is unavailable");
   await expect(page.locator("main").getByRole("alert")).toHaveCount(0);
   const statement = "Only export approved records. Customers must not be required to use SSO.";
+  await page.getByRole("button", { name: "Paste notes" }).click();
   await page.getByLabel("Conversation text").fill(statement);
   await page.getByLabel("Source identifier (optional)").fill("mvp-notes");
   const submitted = page.waitForResponse(response => response.url().endsWith("/text-analysis") && response.request().method() === "POST");
-  await page.getByRole("button", { name: "Analyze with Groq" }).click();
+  await page.getByRole("button", { name: "Draft requirements" }).click();
   const run = await (await submitted).json();
   expect(run.status).toBe("queued");
   await expect(page.getByRole("status").filter({ hasText: "Analysis run" })).toContainText("queued");
@@ -130,8 +132,8 @@ test("text to persisted approved requirement and immutable Markdown handoff", as
   await page.getByRole("button", { name: "Save proposed requirement" }).click();
   const artifact = await (await saving).json();
   expect(artifact.body.provenance.source_id).toBe("mvp-notes");
-  await page.getByRole("button", { name: /requirement: Approved record export/ }).click();
-  await page.getByRole("button", { name: "Approve artifact", exact: true }).click();
+  await page.getByRole("button", { name: /Approved record export/ }).click();
+  await page.getByRole("button", { name: "Approve record", exact: true }).click();
   const creating = page.waitForResponse(response => response.url().endsWith("/development-task") && response.request().method() === "POST");
   await page.getByRole("button", { name: "Create development task" }).click();
   const task = await (await creating).json();
@@ -171,19 +173,20 @@ test("approved lead automation exports and records controlled mock evidence", as
   const session = await post(`/projects/${project.id}/live-sessions`);
   await page.goto(`/workspace/live/${project.id}?session=${session.id}`);
   const notes = "Inbound lead arrives by webhook. Validate name, email, and region. Route NA leads to north-america and update the mock CRM. Record failures.";
+  await page.getByRole("button", { name: "Paste notes" }).click();
   await page.getByLabel("Conversation text").fill(notes);
   await page.getByLabel("Source identifier (optional)").fill("lead-notes");
-  await page.getByRole("button", { name: "Analyze with Groq" }).click();
+  await page.getByRole("button", { name: "Draft requirements" }).click();
   await expect(page.getByTestId("automation-spec")).toContainText("Inbound lead routing", { timeout: 15000 });
   await page.getByRole("button", { name: "Save proposed requirement" }).click();
-  await page.getByRole("button", { name: /requirement: Inbound lead automation/ }).click();
-  await page.getByRole("button", { name: "Approve artifact", exact: true }).click();
-  await page.getByRole("button", { name: "Export n8n workflow JSON" }).click();
+  await page.getByRole("button", { name: /Inbound lead automation/ }).click();
+  await page.getByRole("button", { name: "Approve record", exact: true }).click();
+  await page.getByRole("button", { name: "Export workflow file" }).click();
   await expect(page.getByTestId("automation-delivery")).toContainText("n8n-nodes-base.webhook");
-  const preview = page.getByTestId("automation-delivery").locator("details").filter({ hasText: "n8n export" }).locator("pre");
+  const preview = page.getByTestId("automation-delivery").locator("details").filter({ hasText: "Workflow file" }).locator("pre");
   const exported = JSON.parse(await preview.innerText()) as { meta?: { tellsmith_artifact_id?: string; approved_spec_hash?: string } };
   const exportDownload = page.waitForEvent("download");
-  await page.getByRole("button", { name: "Download n8n JSON" }).click();
+  await page.getByRole("button", { name: "Download workflow file" }).click();
   const download = await exportDownload;
   expect(download.suggestedFilename()).toContain(exported.meta?.tellsmith_artifact_id ?? "");
   const downloadPath = await download.path();
@@ -191,13 +194,13 @@ test("approved lead automation exports and records controlled mock evidence", as
   const downloaded = JSON.parse(await readFile(downloadPath!, "utf8")) as { meta?: { tellsmith_artifact_id?: string; approved_spec_hash?: string } };
   expect(downloaded.meta?.tellsmith_artifact_id).toBe(exported.meta?.tellsmith_artifact_id);
   expect(downloaded.meta?.approved_spec_hash).toBe(exported.meta?.approved_spec_hash);
-  await page.getByRole("button", { name: "Run controlled mock execution" }).click();
+  await page.getByRole("button", { name: "Run with sample data" }).click();
   await expect(page.getByTestId("automation-delivery")).toContainText("mock-crm-", { timeout: 10000 });
-  await page.getByLabel("Synthetic lead JSON").fill('{"name":"Ada","region":"NA"}');
-  await page.getByRole("button", { name: "Run controlled mock execution" }).click();
+  await page.getByLabel("Sample lead (JSON)").fill('{"name":"Ada","region":"NA"}');
+  await page.getByRole("button", { name: "Run with sample data" }).click();
   await expect(page.getByTestId("automation-delivery")).toContainText("missing_required_fields");
-  await page.getByLabel("Synthetic lead JSON").fill('{"name":"Ada","email":"ada@example.com","region":"NA","simulate_crm_failure":true}');
-  await page.getByRole("button", { name: "Run controlled mock execution" }).click();
+  await page.getByLabel("Sample lead (JSON)").fill('{"name":"Ada","email":"ada@example.com","region":"NA","simulate_crm_failure":true}');
+  await page.getByRole("button", { name: "Run with sample data" }).click();
   await expect(page.getByTestId("automation-delivery")).toContainText("mock_crm_unavailable");
 });
 
@@ -265,13 +268,14 @@ test("automatic transcript scope panel uses speaker evidence and survives replay
   expect(beforeEngineerAction.find((item: { title: string }) => item.title === "Email alerts")?.status).toBe("proposed");
 
   const emailArticle = page.locator(".scope-grid article").filter({ hasText: "Email alerts" }).first();
-  await emailArticle.getByRole("button", { name: "Edit" }).click();
+  await emailArticle.getByRole("button", { name: "Needs work" }).click();
   await emailArticle.locator("input").fill("Email notifications");
   await emailArticle.getByRole("button", { name: "Save edit" }).click();
   await expect(page.locator(".scope-grid")).toContainText("Email notifications");
 
   const lockArticle = page.locator(".scope-grid article").filter({ hasText: "Urgent support queue" }).first();
-  await lockArticle.getByRole("button", { name: "Lock scope" }).click();
+  await lockArticle.getByRole("button", { name: "Approve", exact: true }).click();
+  await page.getByRole("tab", { name: /Locked/ }).click();
   await expect(page.locator(".scope-grid").filter({ hasText: "Urgent support queue" })).toContainText("Urgent support queue");
   const locked = await (await context.request.get(`${api}/live-sessions/${session.id}/scope-items`)).json();
   expect(locked.find((item: { title: string }) => item.title === "Urgent support queue")?.status).toBe("locked");

@@ -60,7 +60,7 @@ def spec_hash(spec: dict[str, Any]) -> str:
 
 
 def locked_scope_spec(items: list[dict[str, Any]]) -> tuple[dict[str, Any] | None, list[str]]:
-    """Combine only engineer-locked configuration into the supported pattern."""
+    """Legacy compatibility helper for callers that still expect the raw spec."""
     configs = [item.get("configuration") for item in items if isinstance(item.get("configuration"), dict) and item.get("configuration")]
     if not configs:
         return None, ["Create a new proposed solution item, add the supported lead-validation configuration while it is proposed, then lock that item. Locked scope items are immutable."]
@@ -73,6 +73,128 @@ def locked_scope_spec(items: list[dict[str, Any]]) -> tuple[dict[str, Any] | Non
                 return None, [f"Locked configuration is contradictory for '{key}'."]
             merged[key] = value
     merged.setdefault("name", "TellSmith locked lead routing")
+    missing = validate_spec(merged)
+    missing.extend(evidence_coverage_gaps(merged))
+    return merged, list(dict.fromkeys(missing))
+
+
+#: Keys copied verbatim from an approved item's configuration. Anything else is
+#: either compiled into a typed element below or reported as unmapped; a config
+#: key is never passed through silently, because the spec is what gets built.
+_PASSTHROUGH_CONFIG_KEYS = ("name", "systems", "failure_behavior")
+#: Configuration keys the compiler consumes into the typed spec.
+_COMPILED_CONFIG_KEYS = ("automation_pattern", "trigger", "required_fields", "field_mappings",
+                         "routing_rules", "actions", "evidence", "missing_details",
+                         "unresolved_evidence", "conditions", "fields")
+
+
+def _provenance(item: dict[str, Any]) -> tuple[str | None, list[str]]:
+    """The scope item and transcript lines an element must trace back to."""
+    scope_id = str(item.get("id")) if item.get("id") else None
+    line_ids: list[str] = []
+    for entry in item.get("evidence") or []:
+        if not isinstance(entry, dict):
+            continue
+        # line_ids carries a multi-line span; line_id is the single-line form.
+        for value in entry.get("line_ids") or ([entry["line_id"]] if entry.get("line_id") else []):
+            if value and str(value) not in line_ids:
+                line_ids.append(str(value))
+    return scope_id, line_ids
+
+
+def compile_approved_scope(items: list[dict[str, Any]]) -> tuple[dict[str, Any] | None, list[str]]:
+    """Compile approved scope items into one typed, traceable automation spec.
+
+    Every trigger, condition, action and field carries the scope items and
+    transcript lines it came from, so the generated workflow can be traced back
+    to what the client approved.
+
+    An approved item the compiler cannot map is never dropped and never aborts
+    the compile: it is recorded in ``spec["unmapped"]`` with a reason and
+    surfaced to the engineer. Only a compile where *nothing* maps has no
+    automation to build, and that is the one case that returns no spec.
+    """
+    merged: dict[str, Any] = {}
+    typed: dict[str, list[dict[str, Any]]] = {"trigger": [], "conditions": [], "actions": [], "fields": []}
+    evidence: list[dict[str, Any]] = []
+    unmapped: list[dict[str, Any]] = []
+
+    for item in items:
+        scope_id, line_ids = _provenance(item)
+        stamp = {"source_scope_item_ids": [scope_id] if scope_id else [], "evidence_line_ids": line_ids}
+        # Evidence from every approved item, not just the first: the coverage check
+        # below has to see the whole approved set to judge it. Both the resolved
+        # transcript spans and the citations carried in the configuration count --
+        # an extracted configuration's citations were already resolved against the
+        # transcript when the item was proposed, or it could not have been approved.
+        config = item.get("configuration")
+        cited = (config.get("evidence") or []) if isinstance(config, dict) else []
+        for entry in [*(item.get("evidence") or []), *cited]:
+            if isinstance(entry, dict) and entry not in evidence:
+                evidence.append(entry)
+
+        if not isinstance(config, dict) or not config:
+            # A plain requirement with no structured configuration. Expected for
+            # most extracted items; it is reported, not treated as an error.
+            unmapped.append({**stamp, "title": item.get("title"), "reason": "no automation configuration to compile"})
+            continue
+        pattern = config.get("automation_pattern")
+        if pattern and pattern != "lead_validation_routing":
+            unmapped.append({**stamp, "title": item.get("title"), "reason": f"unsupported automation pattern '{pattern}'"})
+            continue
+
+        mapped = False
+        if isinstance(config.get("trigger"), dict) and config["trigger"]:
+            typed["trigger"].append({**config["trigger"], **stamp})
+            mapped = True
+        required_fields = [value for value in (config.get("required_fields") or []) if isinstance(value, str)]
+        mapping_sources = {mapping.get("source") for mapping in (config.get("field_mappings") or []) if isinstance(mapping, dict)}
+        for name in required_fields:
+            if name not in mapping_sources:
+                typed["fields"].append({"name": name, "required": True, **stamp})
+                mapped = True
+        for mapping in config.get("field_mappings") or []:
+            if isinstance(mapping, dict):
+                typed["fields"].append({**mapping, "name": mapping.get("source"), "required": mapping.get("source") in required_fields, **stamp})
+                mapped = True
+        for rule in config.get("routing_rules") or []:
+            if isinstance(rule, dict):
+                typed["conditions"].append({**rule, **stamp})
+                mapped = True
+        for action in config.get("actions") or []:
+            if isinstance(action, dict):
+                typed["actions"].append({**action, **stamp})
+                mapped = True
+        if not mapped:
+            unmapped.append({**stamp, "title": item.get("title"), "reason": "no trigger, field, condition or action in its configuration"})
+            continue
+
+        for key in _PASSTHROUGH_CONFIG_KEYS:
+            if key not in config:
+                continue
+            if key in merged and merged[key] != config[key]:
+                return None, [f"Approved items disagree on '{key}'. Re-propose one of them so the build has a single answer."]
+            merged[key] = config[key]
+        for key in config:
+            if key not in _PASSTHROUGH_CONFIG_KEYS and key not in _COMPILED_CONFIG_KEYS:
+                unmapped.append({**stamp, "title": item.get("title"), "reason": f"configuration key '{key}' is not compiled into the spec"})
+
+    if not any(typed.values()):
+        detail = "; ".join(f"{entry.get('title') or entry['source_scope_item_ids']}: {entry['reason']}" for entry in unmapped)
+        return None, [f"No approved requirement compiles into an automation. {detail}" if detail else "There are no approved requirements to compile."]
+
+    merged.setdefault("name", "TellSmith approved automation")
+    merged["evidence"] = evidence
+    merged["unmapped"] = unmapped
+    merged["trigger"] = typed["trigger"]
+    merged["conditions"] = typed["conditions"]
+    merged["actions"] = typed["actions"]
+    merged["fields"] = typed["fields"]
+    # Flattened views the n8n generator and validator already consume.
+    merged["required_fields"] = list(dict.fromkeys(field["name"] for field in typed["fields"] if field.get("required") and field.get("name")))
+    merged["field_mappings"] = [{"source": field["source"], "target": field["target"]} for field in typed["fields"] if field.get("source") and field.get("target")]
+    merged["routing_rules"] = [{key: value for key, value in condition.items() if key not in {"source_scope_item_ids", "evidence_line_ids"}}
+                               for condition in typed["conditions"] if "condition" in condition]
     missing = validate_spec(merged)
     missing.extend(evidence_coverage_gaps(merged))
     return merged, list(dict.fromkeys(missing))

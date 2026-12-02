@@ -41,6 +41,14 @@ class Settings(BaseSettings):
             raise ValueError("APP_ENV must be development, test, or production")
         return value
 
+    @field_validator("cors_origins")
+    @classmethod
+    def explicit_cors_origins(cls, value: str) -> str:
+        origins = [origin.strip() for origin in value.split(",") if origin.strip()]
+        if "*" in origins:
+            raise ValueError("CORS_ORIGINS must list explicit origins when credentials are enabled")
+        return value
+
     @property
     def allowed_origins(self) -> list[str]:
         return [origin.strip().rstrip("/") for origin in self.cors_origins.split(",") if origin.strip()]
