@@ -114,16 +114,28 @@ export default function LiveWorkspace({ params }: { params: Promise<{ projectId:
   const [scope, setScope] = useState<ScopeItem[]>([]);
   const [scopeError, setScopeError] = useState("");
   const [scopeRequest, setScopeRequest] = useState<{ sessionId: string; result: ScopeExtractionResult } | null>(null);
+  const [scopeStalled, setScopeStalled] = useState(false);
+  //: How long to keep waiting on one draft before saying so out loud.
+  const SCOPE_WAIT_MS = 120_000;
+  const scopeDeadlineRef = useRef(0);
   const [scopeSubmitting, setScopeSubmitting] = useState<string | null>(null);
   const currentScopeResult = scopeRequest && scopeRequest.sessionId === selected?.id ? scopeRequest.result : null;
   const scopeProgress = currentScopeResult ? scopeExtractionState(currentScopeResult) : null;
-  const scopeLoading = scopeSubmitting === selected?.id || Boolean(scopeProgress?.running);
+  const scopeLoading = scopeSubmitting === selected?.id || (Boolean(scopeProgress?.running) && !scopeStalled);
 
   useEffect(() => {
     if (!scopeRequest || scopeRequest.sessionId !== selected?.id || !scopeExtractionState(scopeRequest.result).running) return;
+    if (scopeStalled) return;
     let active = true;
     const { sessionId, result } = scopeRequest;
     const timer = window.setInterval(async () => {
+      // A run can sit queued indefinitely when the worker is stopped or busy.
+      // Without a bound the button just reads "Drafting…" forever and says
+      // nothing, so stop waiting and tell the engineer what is actually true.
+      if (Date.now() > scopeDeadlineRef.current) {
+        if (active) setScopeStalled(true);
+        return;
+      }
       try {
         const run = await analysisRun(result.run_id);
         if (!active) return;
@@ -137,7 +149,7 @@ export default function LiveWorkspace({ params }: { params: Promise<{ projectId:
       }
     }, 2500);
     return () => { active = false; window.clearInterval(timer); };
-  }, [scopeRequest, selected?.id]);
+  }, [scopeRequest, selected?.id, scopeStalled]);
   const [externalParticipantId, setExternalParticipantId] = useState("");
   const [editingScopeId, setEditingScopeId] = useState<string | null>(null);
   const [editingScopeTitle, setEditingScopeTitle] = useState("");
@@ -452,6 +464,8 @@ export default function LiveWorkspace({ params }: { params: Promise<{ projectId:
     const sessionId = selected.id;
     setScopeSubmitting(sessionId);
     setScopeError("");
+    setScopeStalled(false);
+    scopeDeadlineRef.current = Date.now() + SCOPE_WAIT_MS;
     try {
       let result: ScopeExtractionResult;
       if (retry && currentScopeResult?.status === "failed") {
@@ -848,6 +862,17 @@ export default function LiveWorkspace({ params }: { params: Promise<{ projectId:
                 >
                   {scopeLoading ? "Drafting…" : "Draft from transcript"}
                 </button>
+              )}
+              {scopeStalled && scopeProgress?.running && (
+                <div role="alert" className="notice notice-warning" data-testid="scope-stalled">
+                  <span>
+                    Still waiting after two minutes. The draft is {currentScopeResult?.status === "running" ? "running" : "queued"} on the
+                    server, which usually means the analysis worker is stopped or working through a backlog.
+                  </span>
+                  <button type="button" className="btn btn-secondary btn-sm" onClick={() => { setScopeStalled(false); scopeDeadlineRef.current = Date.now() + SCOPE_WAIT_MS; }}>
+                    Keep waiting
+                  </button>
+                </div>
               )}
               {scopeProgress?.failed && <div role="alert" className="notice notice-error"><span>{scopeProgress.message}</span><button type="button" className="btn btn-secondary btn-sm" disabled={scopeLoading} onClick={() => void runScopeExtraction(true)}>Retry</button></div>}
               {selected && !isEngineer && tab !== "approved" && (
