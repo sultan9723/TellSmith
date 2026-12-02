@@ -133,6 +133,81 @@ def _compiled_routing_rules(config: dict[str, Any]) -> list[dict[str, Any]]:
     return normalized
 
 
+def _states(text: str, value: str) -> bool:
+    """Whether the text names this exact value as a whole word."""
+    return bool(value) and re.search(rf"(?<![\w-]){re.escape(value)}(?![\w-])", text, re.IGNORECASE) is not None
+
+
+#: Words that mark a requirement as being about field presence rather than
+#: merely mentioning field names in passing.
+_VALIDATION_WORDS = re.compile('\\b(missing|required|mandatory|must\\s+(?:contain|include|have)|present|reject\\w*)\\b', re.IGNORECASE)
+
+
+def _stamped(element: dict[str, Any], scope_id: str | None, line_ids: list[str]) -> dict[str, Any]:
+    """Attach provenance using lists this element alone owns.
+
+    Spreading one shared stamp gave every element from an item the *same* two
+    list objects, so appending to one appended to all of them.
+    """
+    return {**element, "source_scope_item_ids": [scope_id] if scope_id else [], "evidence_line_ids": list(line_ids)}
+
+
+def _attribute_prose_requirements(typed: dict[str, list[dict[str, Any]]], unmapped: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Credit approved requirements that restate a step the spec already has.
+
+    Extraction emits one structured automation_spec plus separate prose
+    requirements covering the same ground -- "Required lead fields" and
+    "Region-based queue routing" describe exactly the validation and routing the
+    spec already carries. Reported as unmapped they read as "not automatable",
+    which is wrong and alarming: they are built, just not the item the structure
+    came from.
+
+    This only ever adds provenance. No step is created from prose, so the
+    generated workflow is unchanged; a requirement is credited solely when it
+    names values that are already in the compiled spec, matched literally.
+    """
+    still_unmapped: list[dict[str, Any]] = []
+    for entry in unmapped:
+        text = entry.pop("_text", "")
+        scope_ids = entry.get("source_scope_item_ids") or []
+        if not text or not scope_ids:
+            still_unmapped.append(entry)
+            continue
+        credited: list[dict[str, Any]] = []
+
+        # The validation step: every required field named, and named as a rule
+        # about presence rather than in passing.
+        required = [field for field in typed["fields"] if field.get("required") and field.get("name")]
+        names = [str(field["name"]) for field in required]
+        if names and _VALIDATION_WORDS.search(text) and all(_states(text, name) for name in names):
+            credited.extend(required)
+
+        # The routing step: a rule is credited only when the requirement names
+        # both its region and the queue that region goes to.
+        routed = [condition for condition in typed["conditions"]
+                  if (parsed := parse_routing_rule(condition)) and _states(text, parsed[0]) and _states(text, parsed[1])]
+        credited.extend(routed)
+        # The reject-unsupported-region branch belongs to a requirement only if
+        # that requirement is demonstrably about routing. "Rejected at intake for
+        # a missing field" is a different rejection, and crediting it here would
+        # claim a trace the transcript does not support.
+        if routed:
+            credited.extend(condition for condition in typed["conditions"]
+                            if parse_routing_rule(condition) is None and is_supported_rejection_rule(condition))
+
+        if not credited:
+            still_unmapped.append(entry)
+            continue
+        for element in credited:
+            for scope_id in scope_ids:
+                if scope_id not in element["source_scope_item_ids"]:
+                    element["source_scope_item_ids"].append(scope_id)
+            for line_id in entry.get("evidence_line_ids") or []:
+                if line_id not in element["evidence_line_ids"]:
+                    element["evidence_line_ids"].append(line_id)
+    return still_unmapped
+
+
 def compile_approved_scope(items: list[dict[str, Any]]) -> tuple[dict[str, Any] | None, list[str]]:
     """Compile approved scope items into one typed, traceable automation spec.
 
@@ -152,7 +227,6 @@ def compile_approved_scope(items: list[dict[str, Any]]) -> tuple[dict[str, Any] 
 
     for item in items:
         scope_id, line_ids = _provenance(item)
-        stamp = {"source_scope_item_ids": [scope_id] if scope_id else [], "evidence_line_ids": line_ids}
         # Evidence from every approved item, not just the first: the coverage check
         # below has to see the whole approved set to judge it. Both the resolved
         # transcript spans and the citations carried in the configuration count --
@@ -167,37 +241,38 @@ def compile_approved_scope(items: list[dict[str, Any]]) -> tuple[dict[str, Any] 
         if not isinstance(config, dict) or not config:
             # A plain requirement with no structured configuration. Expected for
             # most extracted items; it is reported, not treated as an error.
-            unmapped.append({**stamp, "title": item.get("title"), "reason": "no automation configuration to compile"})
+            unmapped.append(_stamped({"title": item.get("title"), "reason": "no automation configuration to compile",
+                                      "_text": f"{item.get('title') or ''} {item.get('body') or ''}"}, scope_id, line_ids))
             continue
         pattern = config.get("automation_pattern")
         if pattern and pattern != "lead_validation_routing":
-            unmapped.append({**stamp, "title": item.get("title"), "reason": f"unsupported automation pattern '{pattern}'"})
+            unmapped.append(_stamped({"title": item.get("title"), "reason": f"unsupported automation pattern '{pattern}'"}, scope_id, line_ids))
             continue
 
         mapped = False
         if isinstance(config.get("trigger"), dict) and config["trigger"]:
-            typed["trigger"].append({**config["trigger"], **stamp})
+            typed["trigger"].append(_stamped(config["trigger"], scope_id, line_ids))
             mapped = True
         required_fields = [value for value in (config.get("required_fields") or []) if isinstance(value, str)]
         mapping_sources = {mapping.get("source") for mapping in (config.get("field_mappings") or []) if isinstance(mapping, dict)}
         for name in required_fields:
             if name not in mapping_sources:
-                typed["fields"].append({"name": name, "required": True, **stamp})
+                typed["fields"].append(_stamped({"name": name, "required": True}, scope_id, line_ids))
                 mapped = True
         for mapping in config.get("field_mappings") or []:
             if isinstance(mapping, dict):
-                typed["fields"].append({**mapping, "name": mapping.get("source"), "required": mapping.get("source") in required_fields, **stamp})
+                typed["fields"].append(_stamped({**mapping, "name": mapping.get("source"), "required": mapping.get("source") in required_fields}, scope_id, line_ids))
                 mapped = True
         for rule in _compiled_routing_rules(config):
             if isinstance(rule, dict):
-                typed["conditions"].append({**rule, **stamp})
+                typed["conditions"].append(_stamped(rule, scope_id, line_ids))
                 mapped = True
         for action in config.get("actions") or []:
             if isinstance(action, dict):
-                typed["actions"].append({**action, **stamp})
+                typed["actions"].append(_stamped(action, scope_id, line_ids))
                 mapped = True
         if not mapped:
-            unmapped.append({**stamp, "title": item.get("title"), "reason": "no trigger, field, condition or action in its configuration"})
+            unmapped.append(_stamped({"title": item.get("title"), "reason": "no trigger, field, condition or action in its configuration"}, scope_id, line_ids))
             continue
 
         for key in _PASSTHROUGH_CONFIG_KEYS:
@@ -208,7 +283,7 @@ def compile_approved_scope(items: list[dict[str, Any]]) -> tuple[dict[str, Any] 
             merged[key] = config[key]
         for key in config:
             if key not in _PASSTHROUGH_CONFIG_KEYS and key not in _COMPILED_CONFIG_KEYS:
-                unmapped.append({**stamp, "title": item.get("title"), "reason": f"configuration key '{key}' is not compiled into the spec"})
+                unmapped.append(_stamped({"title": item.get("title"), "reason": f"configuration key '{key}' is not compiled into the spec"}, scope_id, line_ids))
 
     if not any(typed.values()):
         detail = "; ".join(f"{entry.get('title') or entry['source_scope_item_ids']}: {entry['reason']}" for entry in unmapped)
@@ -216,7 +291,7 @@ def compile_approved_scope(items: list[dict[str, Any]]) -> tuple[dict[str, Any] 
 
     merged.setdefault("name", "TellSmith approved automation")
     merged["evidence"] = evidence
-    merged["unmapped"] = unmapped
+    merged["unmapped"] = _attribute_prose_requirements(typed, unmapped)
     merged["trigger"] = typed["trigger"]
     merged["conditions"] = typed["conditions"]
     merged["actions"] = typed["actions"]
