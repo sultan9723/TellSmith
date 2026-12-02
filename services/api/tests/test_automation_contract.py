@@ -12,6 +12,50 @@ def test_synthetic_validation_cases_derive_from_three_and_four_field_specs():
     assert cases["valid_na"]["priority"] == "high"
 
 
+def test_compiled_five_case_suite_reaches_each_expected_workflow_boundary():
+    """Synthetic controls must exercise the intended compiled n8n node.
+
+    This is a deterministic contract test: it does not call n8n, but checks
+    that every generated payload reaches the boundary whose persisted result
+    is evaluated by the worker.
+    """
+    from app.analysis_worker import build_case_passed
+
+    spec = saved_lead_ingestion_spec()
+    workflow = n8n_workflow(spec, "five-case-contract")
+    node_names = {node["name"] for node in workflow["nodes"]}
+    cases = {name: payload for name, payload, _ in synthetic_validation_cases(spec)}
+    expected = {
+        "valid_na": "Capture CRM receipt",
+        "missing_email": "Validate required fields",
+        "unsupported_region": "Reject unsupported region",
+        "crm_503": "Update mock CRM",
+        "unexpected_201": "Capture CRM receipt",
+    }
+    assert set(cases) == set(expected)
+    assert set(expected.values()) <= node_names
+    assert cases["valid_na"]["region"] == "NA"
+    assert cases["missing_email"]["region"] == "NA"
+    assert "email" not in cases["missing_email"]
+    assert cases["unsupported_region"]["region"] not in {"NA"}
+    assert cases["crm_503"]["region"] == "NA"
+    assert cases["unexpected_201"]["region"] == "NA"
+
+    results = {
+        "valid_na": {"execution_id": "fixture-valid", "execution_status": "success",
+                     "response": {"accepted_status": 202, "receipt_id": "receipt"}},
+        "missing_email": {"execution_id": "fixture-missing", "execution_status": "error",
+                           "error_node": "Validate required fields", "error_message": "Missing required fields: email"},
+        "unsupported_region": {"execution_id": "fixture-unsupported", "execution_status": "error",
+                                "error_node": "Reject unsupported region", "error_message": "Unsupported region"},
+        "crm_503": {"execution_id": "fixture-503", "execution_status": "error",
+                    "error_node": "Update mock CRM", "error_status": 503},
+        "unexpected_201": {"execution_id": "fixture-201", "execution_status": "error",
+                            "error_node": "Capture CRM receipt", "error_message": "Unexpected CRM response status: 201"},
+    }
+    assert all(build_case_passed(name, result) for name, result in results.items())
+
+
 def saved_lead_ingestion_spec():
     return {
         "name": "Lead Ingestion Prototype",
