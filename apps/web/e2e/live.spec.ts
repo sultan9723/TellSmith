@@ -57,7 +57,7 @@ test("two authorized people exchange media, rejoin, and end a real room", async 
   await two.getByRole("button", { name: "Join meeting", exact: true }).click();
   await expect(one.getByTestId("participants").locator("li")).toHaveCount(2);
   await one.getByRole("button", { name: "End meeting for everyone" }).click();
-  await expect(two.getByTestId("meeting-status")).toContainText("ended", { timeout: 15000 });
+  await expect(two.getByTestId("meeting-status")).toContainText(/ended/i, { timeout: 15000 });
   await expect(two.getByTestId("connection")).toHaveCount(0);
   // The Playwright browser fixture owns these contexts and closes the browser after
   // assertions. Explicit LiveKit room end above prevents lingering room state.
@@ -79,7 +79,9 @@ test("configured voice agent dispatch and proposal become visible", async ({ bro
   await page.getByRole("button", { name: "Enable voice AI", exact: true }).click();
   await expect(page.getByTestId("ai-state")).toHaveText(/connecting|listening|thinking|speaking/,{ timeout: 30000 });
   await expect(page.getByText(proposalTitle, { exact: false })).toBeVisible({ timeout: 120000 });
-  await page.getByRole("tab", { name: /Approved/ }).click();
-  await expect(page.getByText(/Waiting for approval/)).toBeVisible();
+  // Handoff records moved from the Approved tab into Details (top bar "…" menu).
+  await page.getByRole("button", { name: "More" }).click();
+  await page.getByRole("menuitem", { name: "Details" }).click();
+  await expect(page.getByRole("dialog").getByText(/Waiting for approval/)).toBeVisible();
   await context.close();
 });

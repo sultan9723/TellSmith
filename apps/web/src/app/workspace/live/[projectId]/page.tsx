@@ -4,17 +4,17 @@ import { use, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { LiveKitRoom, RoomAudioRenderer, VideoTrack, useTracks, useParticipants, useLocalParticipant, useConnectionState } from "@livekit/components-react";
 import { Track } from "livekit-client";
-import { ApiError, AnalysisRun, Artifact, AutomationAppPreview, AutomationBuild, AutomationPreviewChangeRequest, AutomationPreviewRun, AutomationSpec, CompiledSpecElement, CompiledSpecPreview, DevelopmentTask, LiveJoin, LiveSession, ScopeItem, TranscriptLine, TextAnalysis, apiBaseUrl, request, compiledSpec, analysisRun, analysisRuns, artifactDetail, artifacts, analyzeText, approveArtifact, approveScopeItem, automationExport, executeAutomation, cancelAnalysisRun, confirmTaskCriteria, createArtifact, createDevelopmentTask, createLiveSession, developmentTasks, joinLiveSession, leaveLiveSession, retryAnalysisRun, taskDetail, taskHandoff, bindEngineer, scopeItems, transcriptLines, rejectScopeItem, reproposeScopeItem, extractScope, updateScopeItem, createAutomationBuild, automationBuild as getAutomationBuild, automationPreviewRuns, createAutomationPreview, automationAppPreviews, previewChangeRequests, createPreviewChangeRequest, applyPreviewChange } from "@/lib/api";
+import { ApiError, AnalysisRun, Artifact, AutomationAppPreview, AutomationBuild, AutomationPreviewChangeRequest, AutomationPreviewRun, AutomationSpec, CompiledSpecElement, CompiledSpecPreview, DevelopmentTask, LiveJoin, LiveSession, ScopeItem, TranscriptLine, TextAnalysis, apiBaseUrl, request, compiledSpec, analysisRun, analysisRuns, artifactDetail, artifacts, analyzeText, approveArtifact, approveScopeItem, automationExport, executeAutomation, cancelAnalysisRun, confirmTaskCriteria, createArtifact, createDevelopmentTask, createLiveSession, developmentTasks, joinLiveSession, leaveLiveSession, retryAnalysisRun, taskDetail, taskHandoff, bindEngineer, scopeItems, transcriptLines, rejectScopeItem, reproposeScopeItem, extractScope, updateScopeItem, createAutomationBuild, automationBuild as getAutomationBuild, automationPreviewRuns, createAutomationPreview, automationAppPreviews, previewChangeRequests, createPreviewChangeRequest, applyPreviewChange, organizations, projects } from "@/lib/api";
 import { mergeAnalysisRuns, upsertAnalysisRun } from "@/lib/analysis-history";
 import { normalizePreviewFields } from "@/lib/preview-versions";
 import { scopeExtractionState, type ScopeExtractionResult } from "@/lib/scope-extraction";
 import { previewOutcome } from "@/lib/preview-outcome";
 import { summarizeEvents, unresolvedEvidence } from "@/lib/activity-feed";
 import { TabTranscriptCapture } from "./tab-transcript-capture";
-import { BusyLabel, EmptyState, ErrorNotice, StatusBadge } from "@/components/ui/primitives";
-import { IconCheck, IconList, IconLock, IconMic, IconNote, IconX, LogoMark } from "@/components/ui/icons";
+import { BusyLabel, ErrorNotice, StatusBadge } from "@/components/ui/primitives";
+import { IconCheck, IconChevronDown, IconX, LogoMark } from "@/components/ui/icons";
 import {
-  DiagRow, DiagnosticsDrawer, FlowPreview, NeedsEvidencePill, OverflowMenu, Readiness, ReqTabs, RequirementCard, TranscriptGroups, revealLine,
+  DetailsSheet, DiagRow, FlowPreview, NeedsEvidencePill, OverflowMenu, Readiness, ReqTabs, RequirementCard, TranscriptGroups, revealLine,
   type FlowStep, type QuoteView, type TranscriptGroupView,
 } from "@/components/workspace/parts";
 
@@ -47,8 +47,11 @@ function friendlyError(e: unknown, fallback: string): string {
 }
 
 const SESSION_LABEL: Record<LiveSession["status"], string> = { created: "not started", active: "live", ended: "ended", failed: "stopped unexpectedly" };
+// The one status chip in the top bar.
+const STATUS_CHIP: Record<LiveSession["status"], string> = { created: "Not started", active: "Live", ended: "Ended", failed: "Stopped" };
+const LEAD_FIELDS = [["name", "Name"], ["email", "Email"], ["region", "Region"]] as const;
 const BUILD_LABEL: Record<AutomationBuild["status"], string> = {
-  queued: "Build queued", importing: "Building…", testing: "Testing the build…", succeeded: "Build succeeded",
+  queued: "Build queued", importing: "Building…", testing: "Testing the build…", succeeded: "Build passed",
   failed: "Build failed", cancelled: "Build cancelled", outdated: "Build out of date",
 };
 const RUN_LABEL: Record<AutomationPreviewRun["status"], string> = { queued: "Queued", running: "Running", succeeded: "Finished", failed: "Failed", outdated: "Out of date" };
@@ -203,6 +206,15 @@ export default function LiveWorkspace({ params }: { params: Promise<{ projectId:
   const [activeLine, setActiveLine] = useState<string | null>(null);
   const [notesOpen, setNotesOpen] = useState(false);
   const [showDropped, setShowDropped] = useState(false);
+  const [detailsOpen, setDetailsOpen] = useState(false);
+  const closeDetails = useCallback(() => setDetailsOpen(false), []);
+  // Below 768px only one column shows at a time, picked from the bottom tab bar.
+  const [mobilePane, setMobilePane] = useState<"transcript" | "reqs" | "build">("reqs");
+  const [previewOpenMobile, setPreviewOpenMobile] = useState(false);
+  const [inviteCopied, setInviteCopied] = useState(false);
+  const [projectName, setProjectName] = useState("");
+  const [clientName, setClientName] = useState("");
+  const meetingSelectRef = useRef<HTMLSelectElement>(null);
 
   const report = (e: unknown) => setError(friendlyError(e, "Something went wrong. Try again."));
   const voiceReport = (e: unknown) => setVoiceError(friendlyError(e, "Couldn’t connect to the call."));
@@ -233,6 +245,18 @@ export default function LiveWorkspace({ params }: { params: Promise<{ projectId:
       const requested = new URLSearchParams(window.location.search).get("session");
       setSelected(rows.find(row => row.id === requested) ?? null);
     }).catch(report);
+    return () => { cancelled = true; };
+  }, [projectId]);
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      try {
+        for (const org of await organizations()) {
+          const match = (await projects(org.id)).find(row => row.id === projectId);
+          if (match) { if (!cancelled) { setProjectName(match.name); setClientName(org.name); } return; }
+        }
+      } catch { /* The names only label the breadcrumb; the page works without them. */ }
+    })();
     return () => { cancelled = true; };
   }, [projectId]);
   const selectedId = selected?.id;
@@ -380,7 +404,7 @@ export default function LiveWorkspace({ params }: { params: Promise<{ projectId:
     } catch (e) { report(e); }
   }
   async function selectArtifact(id: string) {
-    setArtifactBusy(true); setArtifactError(""); setTab("approved");
+    setArtifactBusy(true); setArtifactError(""); setDetailsOpen(true);
     try { setSelectedArtifact(await artifactDetail(id)); setAutomationExportText(""); setAutomationExportPayload(null); setAutomationResult(null); }
     catch (e) { setArtifactError(friendlyError(e, "Couldn’t open this record.")); }
     finally { setArtifactBusy(false); }
@@ -578,12 +602,12 @@ export default function LiveWorkspace({ params }: { params: Promise<{ projectId:
     for (const line of transcript) {
       const id = line.speaker_external_participant_id;
       if (names.has(id)) continue;
-      if (engineerExternalId && id === engineerExternalId) names.set(id, { name: "Engineer", role: "Your side", initials: "EN", you: true });
+      if (engineerExternalId && id === engineerExternalId) names.set(id, { name: "You", role: "", initials: "", you: true });
       else { clients += 1; names.set(id, { name: clients === 1 ? "Client" : `Client ${clients}`, role: "", initials: clients === 1 ? "CL" : `C${clients}`, you: false }); }
     }
     return names;
   }, [transcript, engineerExternalId]);
-  const speakerFor = (id: string | undefined) => (id && speakerNames.get(id)) || (id && engineerExternalId === id ? { name: "Engineer", role: "Your side", initials: "EN", you: true } : { name: "Client", role: "", initials: "CL", you: false });
+  const speakerFor = (id: string | undefined) => (id && speakerNames.get(id)) || (id && engineerExternalId === id ? { name: "You", role: "", initials: "", you: true } : { name: "Client", role: "", initials: "CL", you: false });
 
   const baseTime = selected?.started_at ?? selected?.created_at ?? null;
   const clock = (iso: string | undefined) => {
@@ -597,7 +621,7 @@ export default function LiveWorkspace({ params }: { params: Promise<{ projectId:
   };
   const lineDomId = (lineId: string) => `line-${lineId}`;
   const lineByLineId = new Map(transcript.map(line => [line.line_id, line]));
-  const focusLine = (lineId: string) => { setActiveLine(lineId); revealLine(lineDomId(lineId)); };
+  const focusLine = (lineId: string) => { setActiveLine(lineId); setMobilePane("transcript"); revealLine(lineDomId(lineId)); };
 
   const groups: TranscriptGroupView[] = [];
   for (const line of transcript) {
@@ -634,16 +658,18 @@ export default function LiveWorkspace({ params }: { params: Promise<{ projectId:
   // they are the ones blocking the build.
   const awaitingReview = [...needsEvidence, ...proposed];
   const tabs = [
-    { id: "proposed" as const, label: "Proposed", count: awaitingReview.length },
+    { id: "proposed" as const, label: "To review", count: awaitingReview.length },
     { id: "approved" as const, label: "Approved", count: approvedScope.length },
   ];
-  const visibleScope = tab === "proposed" ? awaitingReview : approvedScope;
+  // Open questions are answered, not approved, so they sit in their own group.
+  const reviewCards = awaitingReview.filter(item => item.kind !== "question");
+  const openQuestions = awaitingReview.filter(item => item.kind === "question");
+  const visibleCount = tab === "proposed" ? awaitingReview.length : approvedScope.length;
 
   const activeScopeTotal = proposed.length + needsEvidence.length + approvedScope.length;
-  const segments: ("ok" | "wait" | "warn")[] = [...approvedScope.map(() => "ok" as const), ...proposed.map(() => "wait" as const), ...needsEvidence.map(() => "warn" as const)];
-  const readinessSummary = activeScopeTotal === 0
-    ? "Nothing to build yet. Requirements appear as the client describes what they need."
-    : [proposed.length && `${proposed.length} waiting for the client`, needsEvidence.length && `${needsEvidence.length} need${needsEvidence.length === 1 ? "s" : ""} evidence`].filter(Boolean).join(" · ") || "Every requirement is locked.";
+  const readinessTitle = needsEvidence.length
+    ? `${needsEvidence.length} need${needsEvidence.length === 1 ? "s" : ""} evidence`
+    : approvedScope.length ? "Ready to build" : "Approve a requirement to build";
   const buildRunning = Boolean(automationBuild && ["queued", "importing", "testing"].includes(automationBuild.status));
 
   // Automation preview: derived from structured configuration on requirements.
@@ -709,89 +735,207 @@ export default function LiveWorkspace({ params }: { params: Promise<{ projectId:
     }
     return { trigger, fields, conditions, actions: [{ key: "all", steps: actions }] };
   })();
-  const flowEmpty = flow.trigger.length + flow.fields.length + flow.conditions.length + flow.actions[0].steps.length === 0;
 
   const lastLine = transcript[transcript.length - 1];
   const diagTone: "ok" | "warn" | "off" = error || voiceError || automationBuild?.status === "failed" ? "warn" : selected?.status === "active" ? "ok" : "off";
   const diagSummary = diagTone === "warn" ? "Something needs attention" : selected?.status === "active" ? "Everything is working" : selected ? `Meeting ${SESSION_LABEL[selected.status]}` : "No meeting selected";
   const passedChecks = automationBuild ? Object.values(automationBuild.test_results).filter(result => (result as { verdict?: string }).verdict === "passed").length : 0;
   const totalChecks = automationBuild ? Object.keys(automationBuild.test_results).length : 0;
+  const failedChecks = automationBuild ? Object.entries(automationBuild.test_results).filter(([, result]) => (result as { verdict?: string }).verdict !== "passed").map(([name]) => humanize(name)) : [];
+  const buildResultText = !automationBuild ? "" : automationBuild.status === "succeeded"
+    ? `Build passed${totalChecks ? `, ${passedChecks} of ${totalChecks}` : ""}`
+    : automationBuild.status === "failed" ? `Build failed${totalChecks ? `: ${passedChecks} of ${totalChecks} checks passed` : ""}` : BUILD_LABEL[automationBuild.status];
+  const isLiveMeeting = Boolean(selected && !["ended", "failed"].includes(selected.status));
+  const scopeCount = scope.filter(item => item.status !== "rejected").length;
+  const meetingDay = (row: LiveSession) => new Date(row.created_at).toLocaleDateString([], { month: "short", day: "numeric", year: "numeric" });
+  const meetingLabel = (row: LiveSession) => {
+    const time = new Date(row.created_at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+    const counts = row.id === selected?.id ? ` · ${transcript.length} line${transcript.length === 1 ? "" : "s"} · ${scopeCount} requirement${scopeCount === 1 ? "" : "s"}` : "";
+    return `${time}${counts} · ${STATUS_CHIP[row.status]}`;
+  };
+  const meetingDays = sessions.reduce<{ day: string; rows: LiveSession[] }[]>((acc, row) => {
+    const day = meetingDay(row); const last = acc[acc.length - 1];
+    if (last && last.day === day) last.rows.push(row); else acc.push({ day, rows: [row] });
+    return acc;
+  }, []);
+  const startMeeting = () => { if (!busy) void action(async () => { const row = await createLiveSession(projectId); setSelected(row); await refresh(); }); };
+  const copyInvite = () => {
+    if (!selected) return;
+    void navigator.clipboard.writeText(`${window.location.origin}/workspace/live/${projectId}?session=${selected.id}`)
+      .then(() => { setInviteCopied(true); window.setTimeout(() => setInviteCopied(false), 2000); })
+      .catch(report);
+  };
+  const parsedLead = (() => { try { const value: unknown = JSON.parse(previewLead); return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null; } catch { return null; } })();
+  const leadField = (key: string) => (typeof parsedLead?.[key] === "string" ? parsedLead[key] as string : "");
+  const setLeadField = (key: string, value: string) => setPreviewLead(JSON.stringify({ ...(parsedLead ?? {}), [key]: value }));
 
   const latestOutcome = automationBuild?.status === "succeeded"
     ? previewRuns.map(run => ({ run, outcome: previewOutcome(automationBuild, run) })).find(entry => entry.outcome)
     : undefined;
+
+  const renderScopeCard = (item: ScopeItem) => {
+    const quote = quoteFor(item);
+    const status = item.status === "needs_evidence" ? "evidence" : item.status === "approved" ? "approved" : item.status === "locked" ? "locked" : "proposed";
+    const unresolved = unresolvedEvidence(item.configuration);
+    const editing = editingScopeId === item.id;
+    return (
+      <RequirementCard key={item.id} status={status} eyebrow={item.kind === "question" ? KIND_LABEL.question : undefined} time={quote?.time}
+        title={editing ? <span className="sr-only">Editing {item.title}</span> : item.title}
+        body={editing ? undefined : item.body}
+        quote={editing ? null : quote}
+        missing={editing ? undefined : item.status === "needs_evidence"
+          ? (unresolved.length ? <>These words weren’t found in the transcript: {unresolved.map(q => `“${q}”`).join(", ")}. Drop it, or ask the client to say it on the call.</> : "No line in the transcript supports this yet. Drop it, or ask the client to confirm it on the call.")
+          : "No quote yet"}
+      >
+        {editing ? (
+          <form className="stack" onSubmit={e => { e.preventDefault(); void saveScopeEdit(item); }}>
+            <div className="field">
+              <label className="field-label" htmlFor={`kind-${item.id}`}>Type</label>
+              <select id={`kind-${item.id}`} className="select" aria-label="Scope label" value={editingScopeKind} onChange={e => setEditingScopeKind(e.target.value as ScopeItem["kind"])}>
+                <option value="problem">Problem</option><option value="proposal">Proposal</option><option value="question">Open question</option>
+              </select>
+            </div>
+            <div className="field">
+              <label className="field-label" htmlFor={`title-${item.id}`}>Requirement</label>
+              <input id={`title-${item.id}`} className="input" value={editingScopeTitle} onChange={e => setEditingScopeTitle(e.target.value)} />
+            </div>
+            <div className="field">
+              <label className="field-label" htmlFor={`body-${item.id}`}>Details</label>
+              <textarea id={`body-${item.id}`} className="textarea" value={editingScopeBody} onChange={e => setEditingScopeBody(e.target.value)} />
+            </div>
+            <div className="card-actions">
+              <button type="submit" className="btn btn-primary btn-sm">Save edit</button>
+              <button type="button" className="btn btn-ghost btn-sm" onClick={() => setEditingScopeId(null)}>Cancel</button>
+            </div>
+          </form>
+        ) : (
+          <>
+            {item.evidence.length > 1 && (
+              <details className="disclosure">
+                <summary>{item.evidence.length - 1} more quote{item.evidence.length === 2 ? "" : "s"}</summary>
+                <ul style={{ margin: "8px 0 0", paddingLeft: 18, display: "flex", flexDirection: "column", gap: 4 }} className="t-small">
+                  {item.evidence.slice(1).map((ev, i) => <li key={`${ev.line_id}-${i}`}>“{ev.excerpt}” · {speakerFor(ev.speaker_id).name}{ev.timestamp ? ` · ${clock(ev.timestamp)}` : ""}</li>)}
+                </ul>
+              </details>
+            )}
+            {isEngineer && item.status === "proposed" && (
+              <div className="card-actions">
+                {item.kind === "question" ? (
+                  <button type="button" className="btn btn-secondary btn-sm" title="Answer this question by rewording it as a requirement" onClick={() => startScopeEdit(item)}>Answer</button>
+                ) : (
+                  <button type="button" className="btn btn-secondary btn-sm" title="Approve this requirement for the build" onClick={() => void scopeAction(item, approveScopeItem)}>Approve</button>
+                )}
+                <span style={{ marginLeft: "auto" }}>
+                  <OverflowMenu label={`More actions for ${item.title}`} actions={[
+                    { key: "edit", label: "Edit wording", onSelect: () => startScopeEdit(item) },
+                    { key: "drop", label: "Drop", danger: true, onSelect: () => void scopeAction(item, rejectScopeItem) },
+                  ]} />
+                </span>
+              </div>
+            )}
+            {isEngineer && item.status === "needs_evidence" && (
+              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                <div className="card-actions">
+                  <button type="button" className="btn btn-secondary btn-sm" disabled aria-describedby={`why-${item.id}`}>Approve</button>
+                  <span style={{ marginLeft: "auto" }}>
+                    <OverflowMenu label={`More actions for ${item.title}`} actions={[
+                      { key: "edit", label: "Edit wording", onSelect: () => startScopeEdit(item) },
+                      { key: "drop", label: "Drop", danger: true, onSelect: () => void scopeAction(item, rejectScopeItem) },
+                    ]} />
+                  </span>
+                </div>
+                <span className="btn-hint" id={`why-${item.id}`}>Add a supporting quote to approve this.</span>
+              </div>
+            )}
+          </>
+        )}
+      </RequirementCard>
+    );
+  };
 
   /* ---------------- Render ---------------- */
 
   return (
     <div className="ws">
       <header className="ws-top">
-        <Link href="/workspace" aria-label="All workspaces" style={{ display: "flex" }}><LogoMark /></Link>
-        <div style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0 }}>
-          <nav aria-label="Breadcrumb" className="ws-crumbs">
-            <Link href="/workspace">Workspaces</Link>
-            <span className="sep" aria-hidden>/</span>
-            <strong>Live call</strong>
-          </nav>
-          <p className="cap" style={{ margin: 0 }}>Read what the client said, approve the requirements that quote it, then build.</p>
-        </div>
-        {selected && (
-          <span className={`badge ${selected.status === "active" ? "badge-outline" : "badge-muted"}`}>
-            <span className={`dot ${selected.status === "active" ? "dot-live" : selected.status === "failed" ? "dot-warn" : "dot-off"}`} />
-            <span data-testid="meeting-status">Meeting {SESSION_LABEL[selected.status]}</span>
-          </span>
+        <Link href="/workspace" aria-label="All clients" className="ws-logo"><LogoMark /></Link>
+        <nav aria-label="Breadcrumb" className="ws-crumbs">
+          <Link href="/workspace">{clientName || "Clients"}</Link>
+          <span className="sep" aria-hidden>/</span>
+          <strong>{projectName || "Live call"}</strong>
+        </nav>
+        {sessions.length > 0 && (
+          <>
+            <label className="sr-only" htmlFor="meeting-select">Meeting</label>
+            <select id="meeting-select" ref={meetingSelectRef} className="select ws-meeting" aria-label="Meeting"
+              value={selected?.id ?? ""} disabled={!!join}
+              onFocus={() => { if (!busy) void refresh().catch(report); }}
+              onChange={e => { setSelected(sessions.find(row => row.id === e.target.value) ?? null); setAnalysisRunState(null); setAnalysis(null); setAnalysisHistory([]); setActiveLine(null); }}>
+              <option value="">Choose a meeting</option>
+              {meetingDays.map(group => (
+                <optgroup key={group.day} label={group.day}>
+                  {group.rows.map(row => <option key={row.id} value={row.id}>{meetingLabel(row)}</option>)}
+                </optgroup>
+              ))}
+            </select>
+          </>
         )}
         <div className="ws-top-actions">
-          <label className="sr-only" htmlFor="meeting-select">Meeting</label>
-          <select id="meeting-select" className="select" aria-label="Meeting" style={{ height: 32, width: "auto", maxWidth: 260, fontSize: 13 }}
-            value={selected?.id ?? ""} disabled={!!join}
-            onChange={e => { setSelected(sessions.find(row => row.id === e.target.value) ?? null); setAnalysisRunState(null); setAnalysis(null); setAnalysisHistory([]); setActiveLine(null); }}>
-            <option value="">{sessions.length ? "Choose a meeting" : "No meetings yet"}</option>
-            {sessions.map(row => <option key={row.id} value={row.id}>{new Date(row.created_at).toLocaleString([], { dateStyle: "medium", timeStyle: "short" })} · {SESSION_LABEL[row.status]}</option>)}
-          </select>
-          <button type="button" className="btn btn-ghost btn-sm" onClick={() => { if (!busy) void action(refresh); }}>Refresh meetings</button>
-          {selected && <button type="button" className="btn btn-secondary btn-sm" onClick={() => setNotesOpen(true)}><IconNote />Paste notes</button>}
-          {!join && (
-            <button type="button" className={selected ? "btn btn-secondary btn-sm" : "btn btn-primary btn-sm"}
-              onClick={() => { if (!busy) void action(async () => { const row = await createLiveSession(projectId); setSelected(row); await refresh(); }); }}>
-              Start meeting
-            </button>
+          {selected && (
+            <span className="badge badge-muted ws-status">
+              <span className={`dot ${selected.status === "active" ? "dot-live" : selected.status === "failed" ? "dot-error" : "dot-off"}`} />
+              <span data-testid="meeting-status">{STATUS_CHIP[selected.status]}</span>
+            </span>
           )}
-          {selected && !["ended", "failed"].includes(selected.status) && (
+          {isLiveMeeting && (
+            <button type="button" className="btn btn-secondary btn-sm hide-mobile" onClick={copyInvite}>{inviteCopied ? "Copied" : "Copy invite link"}</button>
+          )}
+          {selected && isLiveMeeting && (
             <button type="button" className="btn btn-danger-outline btn-sm"
               onClick={() => { if (!busy) void action(async () => { await request(`/live-sessions/${selected.id}/end`, { method: "POST" }, true); setClosingRoom(true); await refresh(); }); }}>
               End meeting for everyone
             </button>
           )}
+          <OverflowMenu label="More" actions={[
+            ...(selected && !join ? [{ key: "new", label: "New meeting", onSelect: startMeeting }] : []),
+            ...(selected ? [{ key: "details", label: "Details", onSelect: () => setDetailsOpen(true), className: "hide-mobile" }] : []),
+          ]} />
         </div>
         {error && <div style={{ flexBasis: "100%" }}><ErrorNotice>{error}</ErrorNotice></div>}
       </header>
 
-      <main className="ws-cols">
+      {!selected ? (
+        <main className="ws-empty">
+          <div className="ws-empty-inner">
+            <h1 className="ws-empty-title">No meeting open</h1>
+            <p className="muted">Read what the client said, approve the requirements that quote it, then build.</p>
+            <div className="ws-empty-actions">
+              {!join && <button type="button" className="btn btn-primary" aria-busy={busy} onClick={startMeeting}><BusyLabel busy={busy} idle="Start meeting" working="Starting…" /></button>}
+              {sessions.length > 0 && (
+                <button type="button" className="btn btn-ghost" onClick={() => {
+                  const el = meetingSelectRef.current as (HTMLSelectElement & { showPicker?: () => void }) | null;
+                  el?.focus();
+                  try { el?.showPicker?.(); } catch { /* Some browsers only open the list on a direct click. */ }
+                }}>Open a past meeting</button>
+              )}
+            </div>
+          </div>
+        </main>
+      ) : (
+      <>
+      <main className="ws-cols" data-active-pane={mobilePane}>
         {/* ---------------- Left: call + transcript ---------------- */}
-        <section className="ws-col" aria-labelledby="h-transcript">
+        <section className="ws-col" data-pane="transcript" aria-labelledby="h-transcript">
           <div className="ws-col-body" style={{ paddingTop: 16, display: "flex", flexDirection: "column", gap: 16 }}>
-            {!selected ? (
-              <EmptyState icon={<IconMic size={18} />} title="No meeting open" compact>
-                Start a meeting, or choose an earlier one from the list at the top.
-              </EmptyState>
-            ) : (
-              <div className="panel" style={{ padding: 14, display: "flex", flexDirection: "column", gap: 12 }}>
+            {(join || isLiveMeeting || voiceError) && (
+              <div className="live-panel">
                 {!join ? (
-                  <>
-                    {!["ended", "failed"].includes(selected.status) && (
-                      <button type="button" className="btn btn-primary btn-sm" style={{ alignSelf: "flex-start" }} aria-busy={busy}
-                        onClick={() => { if (!busy) void voiceAction(async () => { setClosingRoom(false); setJoin(await joinLiveSession(selected.id, deviceId)); }); }}>
-                        <BusyLabel busy={busy} idle="Join meeting" working="Joining…" />
-                      </button>
-                    )}
-                    <div className="field">
-                      <label className="field-label" htmlFor="invite-link">Invitation link</label>
-                      <input id="invite-link" className="input" aria-label="Invitation link" readOnly style={{ height: 32, fontSize: 12 }}
-                        value={typeof window === "undefined" ? "" : `${window.location.origin}/workspace/live/${projectId}?session=${selected.id}`} />
-                      <span className="field-hint">Only members of this workspace can join with it.</span>
-                    </div>
-                  </>
+                  isLiveMeeting && (
+                    <button type="button" className="btn btn-primary btn-sm" style={{ alignSelf: "flex-start" }} aria-busy={busy}
+                      onClick={() => { if (!busy) void voiceAction(async () => { setClosingRoom(false); setJoin(await joinLiveSession(selected.id, deviceId)); }); }}>
+                      <BusyLabel busy={busy} idle="Join meeting" working="Joining…" />
+                    </button>
+                  )
                 ) : (
                   <LiveKitRoom token={join.token} serverUrl={join.livekit_url} connect={!closingRoom} audio={false} video={false} onError={voiceReport} onDisconnected={handleDisconnected}>
                     <MeetingControls leave={leave} />
@@ -801,36 +945,29 @@ export default function LiveWorkspace({ params }: { params: Promise<{ projectId:
                   </LiveKitRoom>
                 )}
                 {voiceError && <p role="alert" className="inline-error">{voiceError}</p>}
-                <aside style={{ display: "flex", flexDirection: "column", gap: 8, paddingTop: 12, borderTop: "1px solid var(--gray-200)" }} aria-label="Voice assistant">
-                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                    <span style={{ fontSize: 13, fontWeight: 600 }}>Voice assistant</span>
-                    <span className="badge badge-muted" style={{ marginLeft: "auto" }}><span role="status" data-testid="ai-state">{agentLabel}</span></span>
-                  </div>
-                  {agent === "disabled" ? (
-                    <p className="t-small muted">Voice AI is unavailable right now. The transcript and notes still draft requirements.</p>
-                  ) : (
-                    <>
-                      <button type="button" className="btn btn-secondary btn-sm" style={{ alignSelf: "flex-start" }}
-                        disabled={!join || agent === "unavailable"} aria-describedby="voice-hint"
-                        onClick={() => voiceAction(async () => { const run = await request<{ status: string }>(`/live-sessions/${selected.id}/ai-agent`, { method: "POST" }, true); setAgent(run.status); })}>
-                        Enable voice AI
-                      </button>
-                      <span className="btn-hint" id="voice-hint">{!join ? "Join the meeting first." : agent === "unavailable" ? "Not available for this meeting." : "Listens along and suggests requirements. Nothing is recorded."}</span>
-                    </>
-                  )}
-                </aside>
+                {isLiveMeeting && agent !== "disabled" && (
+                  <aside style={{ display: "flex", flexDirection: "column", gap: 8, paddingTop: 12, borderTop: "1px solid var(--gray-200)" }} aria-label="Voice assistant">
+                    <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                      <span style={{ fontSize: 13, fontWeight: 600 }}>Voice assistant</span>
+                      <span className="badge badge-muted" style={{ marginLeft: "auto" }}><span role="status" data-testid="ai-state">{humanize(agentLabel)}</span></span>
+                    </div>
+                    <button type="button" className="btn btn-secondary btn-sm" style={{ alignSelf: "flex-start" }}
+                      disabled={!join || agent === "unavailable"} aria-describedby="voice-hint"
+                      onClick={() => voiceAction(async () => { const run = await request<{ status: string }>(`/live-sessions/${selected.id}/ai-agent`, { method: "POST" }, true); setAgent(run.status); })}>
+                      Enable voice AI
+                    </button>
+                    <span className="btn-hint" id="voice-hint">{!join ? "Join the meeting first." : agent === "unavailable" ? "Not available for this meeting." : "Listens along and suggests requirements. Nothing is recorded."}</span>
+                  </aside>
+                )}
               </div>
             )}
 
-            <div style={{ display: "flex", alignItems: "center", gap: 10, paddingTop: 4 }}>
+            <div className="ws-col-headline">
               <h2 className="ws-col-title" id="h-transcript">Transcript</h2>
-              <span className="cap tnum">{transcript.length} line{transcript.length === 1 ? "" : "s"}</span>
-              {selected?.status === "active" && <span className="cap" style={{ marginLeft: "auto", display: "inline-flex", alignItems: "center", gap: 6 }}><span className="dot dot-live" />Following live</span>}
+              {selected.status === "active" && <span className="cap" style={{ marginLeft: "auto", display: "inline-flex", alignItems: "center", gap: 6 }}><span className="dot dot-live" />Following live</span>}
             </div>
             {transcript.length === 0 ? (
-              <EmptyState icon={<IconMic size={18} />} title={selected ? "Waiting for the call" : "No transcript yet"} compact>
-                {selected ? "Lines appear here as people speak, grouped by speaker." : "Open a meeting to see what’s been said."}
-              </EmptyState>
+              <p className="ws-empty-line">{isLiveMeeting ? "Waiting for the first words…" : "No transcript"}</p>
             ) : (
               <div style={{ marginLeft: -8, marginRight: -8 }}>
                 <TranscriptGroups groups={groups} activeKey={activeLine} lineTestId="transcript-line" />
@@ -840,11 +977,18 @@ export default function LiveWorkspace({ params }: { params: Promise<{ projectId:
         </section>
 
         {/* ---------------- Centre: requirements ---------------- */}
-        <section className="ws-col ws-col-reqs" aria-labelledby="h-reqs">
+        <section className="ws-col ws-col-reqs" data-pane="reqs" aria-labelledby="h-reqs">
           <div className="ws-reqs-head">
             <div style={{ display: "flex", alignItems: "center", gap: 10, minHeight: 48 }}>
               <h2 className="ws-col-title" id="h-reqs">Requirements</h2>
-              <span style={{ marginLeft: "auto" }}><NeedsEvidencePill count={needsEvidence.length} /></span>
+              <span style={{ marginLeft: "auto", display: "inline-flex", alignItems: "center", gap: 8 }}>
+                <NeedsEvidencePill count={needsEvidence.length} />
+                <span className="hide-mobile">
+                  <OverflowMenu label="Add requirements" triggerClassName="btn btn-secondary btn-sm"
+                    trigger={<>Add<IconChevronDown size={14} /></>}
+                    actions={[{ key: "notes", label: "Paste notes", onSelect: () => setNotesOpen(true) }]} />
+                </span>
+              </span>
             </div>
             <ReqTabs tabs={tabs} value={tab} onChange={setTab} label="Requirement status" panelId="req-panel" />
           </div>
@@ -888,95 +1032,17 @@ export default function LiveWorkspace({ params }: { params: Promise<{ projectId:
                 </div>
               )}
 
-              {tab !== "approved" && (
-                <div className="scope-grid" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-                  {visibleScope.map(item => {
-                    const quote = quoteFor(item);
-                    const status = item.status === "needs_evidence" ? "evidence" : item.status === "approved" ? "approved" : item.status === "locked" ? "locked" : "proposed";
-                    const unresolved = unresolvedEvidence(item.configuration);
-                    const editing = editingScopeId === item.id;
-                    return (
-                      <RequirementCard key={item.id} status={status} eyebrow={KIND_LABEL[item.kind]} time={quote?.time}
-                        title={editing ? <span className="sr-only">Editing {item.title}</span> : item.title}
-                        body={editing ? undefined : item.body}
-                        quote={editing ? null : quote}
-                        missing={editing ? undefined : item.status === "needs_evidence"
-                          ? (unresolved.length ? <>These words weren’t found in the transcript: {unresolved.map(q => `“${q}”`).join(", ")}. Drop it, or ask the client to say it on the call.</> : "No line in the transcript supports this yet. Drop it, or ask the client to confirm it on the call.")
-                          : "No supporting quote yet."}
-                      >
-                        {editing ? (
-                          <form className="stack" onSubmit={e => { e.preventDefault(); void saveScopeEdit(item); }}>
-                            <div className="field">
-                              <label className="field-label" htmlFor={`kind-${item.id}`}>Type</label>
-                              <select id={`kind-${item.id}`} className="select" aria-label="Scope label" value={editingScopeKind} onChange={e => setEditingScopeKind(e.target.value as ScopeItem["kind"])}>
-                                <option value="problem">Problem</option><option value="proposal">Proposal</option><option value="question">Open question</option>
-                              </select>
-                            </div>
-                            <div className="field">
-                              <label className="field-label" htmlFor={`title-${item.id}`}>Requirement</label>
-                              <input id={`title-${item.id}`} className="input" value={editingScopeTitle} onChange={e => setEditingScopeTitle(e.target.value)} />
-                            </div>
-                            <div className="field">
-                              <label className="field-label" htmlFor={`body-${item.id}`}>Details</label>
-                              <textarea id={`body-${item.id}`} className="textarea" value={editingScopeBody} onChange={e => setEditingScopeBody(e.target.value)} />
-                            </div>
-                            <div className="card-actions">
-                              <button type="submit" className="btn btn-primary btn-sm">Save edit</button>
-                              <button type="button" className="btn btn-ghost btn-sm" onClick={() => setEditingScopeId(null)}>Cancel</button>
-                            </div>
-                          </form>
-                        ) : (
-                          <>
-                            {item.evidence.length > 1 && (
-                              <details className="disclosure">
-                                <summary>{item.evidence.length - 1} more quote{item.evidence.length === 2 ? "" : "s"}</summary>
-                                <ul style={{ margin: "8px 0 0", paddingLeft: 18, display: "flex", flexDirection: "column", gap: 4 }} className="t-small">
-                                  {item.evidence.slice(1).map((ev, i) => <li key={`${ev.line_id}-${i}`}>“{ev.excerpt}” · {speakerFor(ev.speaker_id).name}{ev.timestamp ? ` · ${clock(ev.timestamp)}` : ""}</li>)}
-                                </ul>
-                              </details>
-                            )}
-                            {isEngineer && item.status === "proposed" && (
-                              <div className="card-actions">
-                                <button type="button" className="btn btn-primary btn-sm" title="Approve this requirement for the build" onClick={() => void scopeAction(item, approveScopeItem)}>
-                                  <IconCheck />Approve
-                                </button>
-                                <span style={{ marginLeft: "auto" }}>
-                                  <OverflowMenu label={`More actions for ${item.title}`} actions={[
-                                    { key: "edit", label: "Edit wording", onSelect: () => startScopeEdit(item) },
-                                    { key: "drop", label: "Drop", danger: true, onSelect: () => void scopeAction(item, rejectScopeItem) },
-                                  ]} />
-                                </span>
-                              </div>
-                            )}
-                            {isEngineer && item.status === "needs_evidence" && (
-                              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                                <div className="card-actions">
-                                  <button type="button" className="btn btn-primary btn-sm" disabled aria-describedby={`why-${item.id}`}><IconLock />Approve</button>
-                                  <span style={{ marginLeft: "auto" }}>
-                                    <OverflowMenu label={`More actions for ${item.title}`} actions={[
-                                      { key: "edit", label: "Edit wording", onSelect: () => startScopeEdit(item) },
-                                      { key: "drop", label: "Drop", danger: true, onSelect: () => void scopeAction(item, rejectScopeItem) },
-                                    ]} />
-                                  </span>
-                                </div>
-                                <span className="btn-hint" id={`why-${item.id}`}>Add a supporting quote to approve this.</span>
-                              </div>
-                            )}
-                            {item.status === "approved" && <span className="badge badge-neutral">Approved for build</span>}
-                          </>
-                        )}
-                      </RequirementCard>
-                    );
-                  })}
-                  {visibleScope.length === 0 && (
-                    <EmptyState icon={<IconList size={18} />} title={
-                      tab === "proposed" ? (selected ? "Nothing waiting for review" : "No meeting open")
-                        : "No approved requirements yet"}>
-                      {tab === "proposed" ? (selected ? "New requirements appear here as the client describes what they need." : "Open a meeting to see its requirements.")
-                        : "Approve a requirement when the client confirms it. Approved requirements are compiled for the build."}
-                    </EmptyState>
+              {(
+                <div className="scope-grid" style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+                  {(tab === "proposed" ? reviewCards : approvedScope).map(renderScopeCard)}
+                  {visibleCount === 0 && <p className="ws-empty-line">{tab === "proposed" ? "Nothing to review yet" : "Nothing approved yet"}</p>}
+                  {tab === "proposed" && openQuestions.length > 0 && (
+                    <div className="stack" style={{ gap: 8, paddingTop: 8 }}>
+                      <h3 className="ws-subhead">Open questions · {openQuestions.length}</h3>
+                      {openQuestions.map(renderScopeCard)}
+                    </div>
                   )}
-                  {dropped.length > 0 && (
+                  {tab === "proposed" && dropped.length > 0 && (
                     <div className="stack" style={{ gap: 8 }}>
                       <button type="button" className="btn btn-ghost btn-sm" style={{ alignSelf: "flex-start" }} aria-expanded={showDropped} onClick={() => setShowDropped(v => !v)}>
                         {showDropped ? "Hide dropped" : `Dropped (${dropped.length})`}
@@ -993,151 +1059,15 @@ export default function LiveWorkspace({ params }: { params: Promise<{ projectId:
                 </div>
               )}
 
-              {tab === "approved" && (
-                <div className="stack" style={{ gap: 12 }}>
-                  <p className="t-small muted">Requirement records for handoff. Approving one needs a workspace owner or admin, and doesn’t start any work by itself.</p>
-                  {artifactError && <p role="alert" className="notice notice-error">{artifactError}</p>}
-                  {items.length === 0 ? (
-                    <EmptyState icon={<IconCheck size={18} />} title="No records yet"
-                      action={selected ? <button type="button" className="btn btn-secondary btn-sm" style={{ marginTop: 6 }} onClick={() => setNotesOpen(true)}>Paste notes</button> : undefined}>
-                      Save a drafted requirement from your notes and it appears here for approval.
-                    </EmptyState>
-                  ) : (
-                    <ul style={{ listStyle: "none", margin: 0, padding: 0, display: "flex", flexDirection: "column", gap: 8 }}>
-                      {items.map(item => (
-                        <li key={item.id}>
-                          <button type="button" className="card" disabled={artifactBusy}
-                            style={{ width: "100%", textAlign: "left", flexDirection: "row", alignItems: "center", gap: 10, padding: "12px 14px", borderColor: selectedArtifact?.id === item.id ? "var(--accent)" : undefined }}
-                            onClick={() => void selectArtifact(item.id)}>
-                            {item.status === "approved" ? <StatusBadge status="approved" /> : <span className="badge badge-neutral">Waiting for approval</span>}
-                            <span style={{ fontWeight: 600, flex: "1 1 auto", minWidth: 0 }}>{item.title}</span>
-                            <span className="cap">{item.artifact_type === "decision" ? "Decision" : "Requirement"}</span>
-                          </button>
-                        </li>
-                      ))}
-                    </ul>
-                  )}
-
-                  {selectedArtifact && (
-                    <article className="card" data-testid="artifact-detail">
-                      <div className="card-row">
-                        {selectedArtifact.status === "approved" ? <StatusBadge status="approved" /> : <span className="badge badge-neutral">Waiting for approval</span>}
-                        <span className="cap">{selectedArtifact.artifact_type === "decision"
-                          ? (typeof selectedArtifact.body.kind === "string" ? (selectedArtifact.body.kind === "exclusion" ? "Scope exclusion" : selectedArtifact.body.kind === "deferred" ? "Deferred decision" : "Decision") : "Decision")
-                          : "Requirement"}</span>
-                      </div>
-                      <h3 className="card-title">{selectedArtifact.title}</h3>
-                      {typeof selectedArtifact.body.statement === "string" && <p className="card-body">{selectedArtifact.body.statement}</p>}
-                      {Array.isArray(selectedArtifact.body.evidence) && (selectedArtifact.body.evidence as { excerpt?: unknown; source_id?: unknown }[]).map((evidence, index) => (
-                        <div key={index} className="quote">
-                          <p className="quote-text">“{typeof evidence.excerpt === "string" ? evidence.excerpt : "Quote unavailable"}”</p>
-                          {typeof evidence.source_id === "string" && <span className="quote-meta">From notes: {evidence.source_id}</span>}
-                        </div>
-                      ))}
-                      {Array.isArray(selectedArtifact.body.suggested_acceptance_criteria) && selectedArtifact.body.suggested_acceptance_criteria.length > 0 && (
-                        <div className="t-small"><span className="cap">Suggested acceptance criteria</span>
-                          <ul style={{ margin: "4px 0 0", paddingLeft: 18 }}>{(selectedArtifact.body.suggested_acceptance_criteria as unknown[]).map((c, i) => <li key={i}>{String(c)}</li>)}</ul>
-                        </div>
-                      )}
-                      {selectedArtifact.status === "proposed" ? (
-                        <button type="button" className="btn btn-primary btn-sm" style={{ alignSelf: "flex-start" }} aria-busy={artifactBusy} onClick={() => void approveSelectedArtifact()}>
-                          <BusyLabel busy={artifactBusy} idle={<><IconCheck />Approve record</>} working="Approving…" />
-                        </button>
-                      ) : (
-                        <p role="status" className="btn-hint">Approved{selectedArtifact.approved_at ? ` ${new Date(selectedArtifact.approved_at).toLocaleString([], { dateStyle: "medium", timeStyle: "short" })}` : ""}.</p>
-                      )}
-                      {selectedArtifact.status === "approved" && selectedArtifact.artifact_type === "requirement" && (
-                        <>
-                          <button type="button" className="btn btn-secondary btn-sm" style={{ alignSelf: "flex-start" }} disabled={artifactBusy} onClick={() => void createTaskFromArtifact()}>Create development task</button>
-                          {Boolean(selectedArtifact.body.automation_spec) && (
-                            <div className="stack" data-testid="automation-delivery" style={{ paddingTop: 12, borderTop: "1px solid var(--gray-200)" }}>
-                              <h4 className="t-title">Deliver the automation</h4>
-                              <p className="btn-hint" data-testid="automation-label">Sample data only. The workflow file holds no passwords or keys, and test runs go to a stand-in system, never a real customer one.</p>
-                              <div className="card-actions">
-                                <button type="button" className="btn btn-secondary btn-sm" onClick={() => void loadAutomationExport()}>Export workflow file</button>
-                                {automationExportPayload && <button type="button" className="btn btn-secondary btn-sm" onClick={downloadAutomationExport}>Download workflow file</button>}
-                              </div>
-                              <div className="field">
-                                <label className="field-label" htmlFor="sample-lead">Sample lead (JSON)</label>
-                                <textarea id="sample-lead" className="textarea mono" value={automationLead} onChange={e => setAutomationLead(e.target.value)} />
-                              </div>
-                              <button type="button" className="btn btn-secondary btn-sm" style={{ alignSelf: "flex-start" }} onClick={() => void runAutomation()}>Run with sample data</button>
-                              {automationError && <p role="alert" className="inline-error">{automationError}</p>}
-                              {automationExportText && <details className="disclosure" open><summary>Workflow file</summary><pre className="code" style={{ marginTop: 8 }}>{automationExportText}</pre></details>}
-                              {automationResult && <details className="disclosure" open><summary>Sample run result</summary><pre className="code" style={{ marginTop: 8 }}>{JSON.stringify(automationResult, null, 2)}</pre></details>}
-                            </div>
-                          )}
-                        </>
-                      )}
-                    </article>
-                  )}
-
-                  <div className="stack" style={{ gap: 10, paddingTop: 8 }}>
-                    <h3 className="t-title">Handoff tasks</h3>
-                    <p className="btn-hint">A task is a snapshot of an approved requirement. Creating or exporting one doesn’t run any code.</p>
-                    {tasks.length === 0 ? <p className="t-small muted">No handoff tasks yet. Approve a record, then create a development task from it.</p> : (
-                      <ul style={{ listStyle: "none", margin: 0, padding: 0, display: "flex", flexDirection: "column", gap: 6 }}>
-                        {tasks.map(task => (
-                          <li key={task.id}>
-                            <button type="button" className="btn btn-ghost btn-sm" style={{ width: "100%", justifyContent: "flex-start" }} onClick={() => void selectTask(task.id)}>
-                              <span style={{ flex: "1 1 auto", textAlign: "left", overflow: "hidden", textOverflow: "ellipsis" }}>{task.title}</span>
-                              <span className={`badge ${task.status === "ready" ? "badge-success" : "badge-neutral"}`}>{task.status === "ready" ? "Ready" : "Draft"}</span>
-                            </button>
-                          </li>
-                        ))}
-                      </ul>
-                    )}
-                    {taskError && <p role="alert" className="inline-error">{taskError}</p>}
-                    {selectedTask && (
-                      <article className="card" data-testid="task-detail">
-                        <div className="card-row"><span className={`badge ${selectedTask.status === "ready" ? "badge-success" : "badge-neutral"}`}>{selectedTask.status === "ready" ? "Ready for handoff" : "Needs acceptance criteria"}</span></div>
-                        <h3 className="card-title">{selectedTask.title}</h3>
-                        <p className="card-body">{selectedTask.objective}</p>
-                        <div className="t-small"><span className="cap">Approved scope</span><p>{snapshotApprovedScope(selectedTask) ?? "The approved wording is missing from this task."}</p></div>
-                        {Array.isArray(selectedTask.scope.evidence) && (selectedTask.scope.evidence as { excerpt?: string; source_id?: string }[]).map((ev, i) => (
-                          <div key={i} className="quote"><p className="quote-text">“{ev.excerpt ?? "Quote unavailable"}”</p>{ev.source_id && <span className="quote-meta">From notes: {ev.source_id}</span>}</div>
-                        ))}
-                        {snapshotSuggestedCriteria(selectedTask).length > 0 && <p className="btn-hint">Suggested: {snapshotSuggestedCriteria(selectedTask).join("; ")}</p>}
-                        <button type="button" className="btn btn-ghost btn-sm" style={{ alignSelf: "flex-start" }} onClick={() => void selectArtifact(selectedTask.source_artifact_id)}>Open source requirement</button>
-                        {selectedTask.confirmed_acceptance_criteria.length > 0 && (
-                          <div className="t-small"><span className="cap">Confirmed acceptance criteria</span>
-                            <ul style={{ margin: "4px 0 0", paddingLeft: 18 }}>{selectedTask.confirmed_acceptance_criteria.map(c => <li key={c}>{c}</li>)}</ul>
-                          </div>
-                        )}
-                        {selectedTask.status !== "ready" ? (
-                          <>
-                            <div className="field">
-                              <label className="field-label" htmlFor="criteria">Confirm acceptance criteria (one per line)</label>
-                              <textarea id="criteria" className="textarea" value={taskCriteria} onChange={e => setTaskCriteria(e.target.value)} />
-                            </div>
-                            <button type="button" className="btn btn-primary btn-sm" style={{ alignSelf: "flex-start" }} disabled={artifactBusy} onClick={() => void confirmCriteria()}>Confirm criteria and mark ready</button>
-                          </>
-                        ) : (
-                          <>
-                            <div className="card-actions">
-                              <button type="button" className="btn btn-secondary btn-sm" onClick={() => void loadHandoff()}>Preview handoff</button>
-                              <button type="button" className="btn btn-secondary btn-sm" disabled={!taskHandoffText} onClick={() => void copyHandoff()}>Copy Markdown</button>
-                              <button type="button" className="btn btn-secondary btn-sm" disabled={!taskHandoffText} onClick={downloadHandoff}>Download Markdown</button>
-                            </div>
-                            {!taskHandoffText && <span className="btn-hint">Preview the handoff first to copy or download it.</span>}
-                            {taskHandoffText && <details className="disclosure" open><summary>Handoff preview</summary><pre className="code" style={{ marginTop: 8 }}>{taskHandoffText}</pre></details>}
-                          </>
-                        )}
-                      </article>
-                    )}
-                  </div>
-                </div>
-              )}
             </div>
           </div>
         </section>
 
         {/* ---------------- Right: build ---------------- */}
-        <section className="ws-col" aria-labelledby="h-build">
+        <section className="ws-col" data-pane="build" aria-labelledby="h-build">
           <div className="ws-col-head"><h2 className="ws-col-title" id="h-build">Build</h2></div>
           <div className="ws-col-body" style={{ display: "flex", flexDirection: "column", gap: 24 }}>
-            <Readiness title={approvedScope.length > 0 && needsEvidence.length === 0 ? `${approvedScope.length} approved — ready to build` : "Build readiness"}
-              approved={approvedScope.length} total={activeScopeTotal} segments={segments} summary={readinessSummary} noun="approved">
+            <Readiness title={readinessTitle} approved={approvedScope.length} total={activeScopeTotal} summary="Nothing to build yet" noun="approved">
               {isEngineer && (
                 <div className="stack" data-testid="scope-build" style={{ gap: 6, marginTop: 4 }}>
                   <button type="button" className="btn btn-primary btn-sm" style={{ alignSelf: "flex-start" }}
@@ -1145,15 +1075,16 @@ export default function LiveWorkspace({ params }: { params: Promise<{ projectId:
                     onClick={() => void startAutomationBuild()}>
                     <BusyLabel busy={buildRunning} idle="Build and test" working="Building…" />
                   </button>
-                  {!buildRunning && <span className="btn-hint" id="build-hint">{approvedScope.length ? `${approvedScope.length} approved requirement${approvedScope.length === 1 ? "" : "s"} will be compiled.` : "Approve a requirement to build."}</span>}
+                  {!buildRunning && !approvedScope.length && <span className="btn-hint" id="build-hint">Approve a requirement to build.</span>}
                   {approvedScope.length > 0 && compiled?.missing.length ? <p role="alert" className="notice notice-warning">{compiled.missing.join(" ")}</p> : null}
                   {buildError && <p role="alert" className="inline-error">{buildError}</p>}
                   {automationBuild && (
                     <p role="status" className="t-small" style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                      <span className={`dot ${automationBuild.status === "succeeded" ? "dot-ok" : automationBuild.status === "failed" ? "dot-warn" : "dot-off"}`} />
-                      {BUILD_LABEL[automationBuild.status]}{totalChecks > 0 && automationBuild.status === "succeeded" ? ` · ${passedChecks} of ${totalChecks} checks passed` : ""}
+                      <span className={`dot ${automationBuild.status === "succeeded" ? "dot-ok" : automationBuild.status === "failed" ? "dot-error" : buildRunning ? "dot-accent" : "dot-off"}`} />
+                      <span className={automationBuild.status === "succeeded" ? "result-ok" : automationBuild.status === "failed" ? "result-error" : undefined}>{buildResultText}</span>
                     </p>
                   )}
+                  {automationBuild?.status === "failed" && failedChecks.length > 0 && <p className="t-small muted">Failing check{failedChecks.length === 1 ? "" : "s"}: {failedChecks.join(", ")}</p>}
                   {automationBuild?.status === "failed" && automationBuild.error_message && <p className="inline-error">{automationBuild.error_message}</p>}
                   {automationBuild?.status === "outdated" && <p className="btn-hint">Approved requirements changed after this build. Build again to include the latest wording.</p>}
                 </div>
@@ -1163,9 +1094,14 @@ export default function LiveWorkspace({ params }: { params: Promise<{ projectId:
             <div className="ws-divider" />
 
             <div className="ws-section" style={{ gap: 16 }}>
-              <span style={{ fontSize: 13, fontWeight: 600 }}>Automation preview</span>
+              <div className="ws-section-head">
+                <h3 className="ws-subhead">Automation preview</h3>
+                <button type="button" className="btn btn-ghost btn-sm show-mobile" aria-expanded={previewOpenMobile} onClick={() => setPreviewOpenMobile(v => !v)}>
+                  {previewOpenMobile ? "Hide preview" : "Show preview"}
+                </button>
+              </div>
+              <div className="mobile-collapsible" data-open={previewOpenMobile} style={{ display: "flex", flexDirection: "column", gap: 16 }}>
               <FlowPreview trigger={flow.trigger} fields={flow.fields} conditions={flow.conditions} actions={flow.actions} />
-              <p className="btn-hint">{flowEmpty ? "The preview fills in as requirements describe a trigger, conditions and actions." : "Solid steps are compiled from approved requirements. Dashed steps join the build once approved."}</p>
               {compiled?.unmapped.length ? (
                 <div role="status" className="notice notice-warning stack" style={{ gap: 6 }} data-testid="unmapped-approved">
                   <strong>{compiled.unmapped.length} approved item{compiled.unmapped.length === 1 ? "" : "s"} not yet automatable</strong>
@@ -1179,25 +1115,38 @@ export default function LiveWorkspace({ params }: { params: Promise<{ projectId:
                   <span className="btn-hint">They stay approved and are recorded with the build. They just produce no automation step.</span>
                 </div>
               ) : null}
+              </div>
             </div>
 
-            <div className="ws-divider" />
+            <div className="ws-divider hide-mobile" />
 
-            <section className="ws-section" data-testid="working-preview" aria-labelledby="h-try">
-              <h3 id="h-try" style={{ fontSize: 13, fontWeight: 600 }}>Try the automation</h3>
-              {!automationBuild && <p className="t-small muted">Build and test a locked requirement first. Then you can run it here with sample data.</p>}
+            <section className="ws-section hide-mobile" data-testid="working-preview" aria-labelledby="h-try">
+              <h3 id="h-try" className="ws-subhead">Test</h3>
+              {!automationBuild && <p className="t-small muted">Available once a build passes.</p>}
               {automationBuild?.status === "outdated" && <p role="status" className="t-small muted">This build is out of date because locked requirements changed. Build again to try it.</p>}
               {buildRunning && <p role="status" className="t-small muted">Building and testing. You can try it once the checks pass.</p>}
               {automationBuild?.status === "failed" && <p role="status" className="t-small" style={{ color: "var(--danger)" }}>Not available because the build failed.</p>}
               {automationBuild?.status === "succeeded" && (
                 <>
                   <p className="btn-hint">Sample data only. Runs go to a stand-in system, never a real customer one.</p>
-                  <div className="field">
-                    <label className="field-label" htmlFor="preview-lead">Preview lead JSON</label>
-                    <textarea id="preview-lead" className="textarea mono" value={previewLead} onChange={e => setPreviewLead(e.target.value)} />
+                  <div className="test-fields">
+                    {LEAD_FIELDS.map(([key, label]) => (
+                      <div className="field" key={key}>
+                        <label className="field-label" htmlFor={`lead-${key}`}>{label}</label>
+                        <input id={`lead-${key}`} className="input" value={leadField(key)} disabled={!parsedLead} onChange={e => setLeadField(key, e.target.value)} />
+                      </div>
+                    ))}
                   </div>
-                  <button type="button" className="btn btn-primary btn-sm" style={{ alignSelf: "flex-start" }} aria-busy={previewBusy} onClick={() => { if (!previewBusy) void runBuildPreview(); }}>
-                    <BusyLabel busy={previewBusy} idle="Run automation preview" working="Running…" />
+                  {!parsedLead && <span className="btn-hint">The sample lead under Advanced isn’t valid JSON. Fix it there to use these fields.</span>}
+                  <details className="disclosure">
+                    <summary>Advanced</summary>
+                    <div className="field" style={{ marginTop: 8 }}>
+                      <label className="field-label" htmlFor="preview-lead">Sample lead as JSON</label>
+                      <textarea id="preview-lead" className="textarea mono" value={previewLead} onChange={e => setPreviewLead(e.target.value)} />
+                    </div>
+                  </details>
+                  <button type="button" className="btn btn-secondary btn-sm" style={{ alignSelf: "flex-start" }} aria-busy={previewBusy} onClick={() => { if (!previewBusy) void runBuildPreview(); }}>
+                    <BusyLabel busy={previewBusy} idle="Run test" working="Running…" />
                   </button>
                   {previewError && <p role="alert" className="inline-error">{previewError}</p>}
                   {previewRuns.length > 0 ? (
@@ -1210,7 +1159,7 @@ export default function LiveWorkspace({ params }: { params: Promise<{ projectId:
                         </li>
                       ))}
                     </ul>
-                  ) : <p className="t-small muted">No runs yet. Edit the sample above and run it.</p>}
+                  ) : <p className="t-small muted">No runs yet</p>}
                 </>
               )}
               {latestOutcome?.outcome && (
@@ -1223,10 +1172,10 @@ export default function LiveWorkspace({ params }: { params: Promise<{ projectId:
             </section>
 
             {automationBuild?.status === "succeeded" && appPreviews.length > 0 && (
-              <section className="ws-section" data-testid="generated-app-preview">
+              <section className="ws-section hide-mobile" data-testid="generated-app-preview">
                 <div className="ws-divider" />
-                <h3 style={{ fontSize: 13, fontWeight: 600 }}>Clickable preview</h3>
-                <p className="btn-hint">Generated from the locked requirement. Sample data only.</p>
+                <h3 className="ws-subhead">Test form</h3>
+                <p className="btn-hint">Generated from the approved requirements. Sample data only.</p>
                 <div className="field">
                   <label className="field-label" htmlFor="preview-version">Version</label>
                   <select id="preview-version" className="select" aria-label="Preview version" value={selectedPreviewVersion}
@@ -1269,64 +1218,31 @@ export default function LiveWorkspace({ params }: { params: Promise<{ projectId:
               </section>
             )}
             {automationBuild?.status === "succeeded" && appPreview?.status === "outdated" && (
-              <section className="ws-section" data-testid="generated-app-preview">
-                <p role="status" className="notice notice-warning">The clickable preview is out of date because the locked requirements changed. Build again to refresh it.</p>
+              <section className="ws-section hide-mobile" data-testid="generated-app-preview">
+                <p role="status" className="notice notice-warning">The test form is out of date because the locked requirements changed. Build again to refresh it.</p>
               </section>
             )}
           </div>
         </section>
       </main>
+      <nav className="ws-mtabs" aria-label="Sections">
+        {([["transcript", "Transcript"], ["reqs", "Requirements"], ["build", "Build"]] as const).map(([id, label]) => (
+          <button key={id} type="button" aria-current={mobilePane === id ? "page" : undefined} onClick={() => setMobilePane(id)}>{label}</button>
+        ))}
+      </nav>
+      </>
+      )}
 
-      <DiagnosticsDrawer summary={diagSummary} tone={diagTone}>
-        <DiagRow label="Meeting" detail={selected ? `Meeting ${SESSION_LABEL[selected.status]}${join ? " · you’re connected" : ""}` : "No meeting open"} tone={selected?.status === "active" ? "ok" : "off"} status={selected?.status === "active" ? "Normal" : "Idle"} />
-        <DiagRow label="Transcript" detail={lastLine ? `${transcript.length} lines · last at ${new Date(lastLine.occurred_at).toLocaleTimeString()}` : "No lines yet"} tone={transcript.length ? "ok" : "off"} status={transcript.length ? "Normal" : "Waiting"} />
-        <DiagRow label="Voice assistant" detail={agent === "disabled" ? "Unavailable on this workspace" : `Currently ${agentLabel}`} tone={agent === "failed" ? "warn" : agent === "disabled" || agent === "off" ? "off" : "ok"} status={agent === "failed" ? "Needs attention" : humanize(agentLabel)} />
-        <DiagRow label="Build" detail={automationBuild ? `${BUILD_LABEL[automationBuild.status]}${totalChecks ? ` · ${passedChecks} of ${totalChecks} checks passed` : ""}` : "Not built yet"} tone={automationBuild?.status === "failed" ? "warn" : automationBuild?.status === "succeeded" ? "ok" : "off"} status={automationBuild?.status === "failed" ? "Needs attention" : automationBuild ? "Normal" : "Idle"} />
-        {(error || voiceError) && <DiagRow label="Last problem" detail={error || voiceError} tone="warn" status="Needs attention" />}
-        {compiled?.specification && (
-          <details className="disclosure" style={{ paddingTop: 12, borderTop: "1px solid var(--gray-200)" }}
-            open={specOpen} onToggle={event => setSpecOpen((event.currentTarget as HTMLDetailsElement).open)}>
-            <summary>Compiled specification</summary>
-            <pre className="mono t-small" style={{ overflowX: "auto", maxHeight: 320, marginTop: 8 }} data-testid="compiled-spec-json">{JSON.stringify(compiled.specification, null, 2)}</pre>
-          </details>
-        )}
-        {isEngineer && scope.length > 0 && (
-          <details className="disclosure" style={{ paddingTop: 12, borderTop: "1px solid var(--gray-200)" }}>
-            <summary>Structured build configuration</summary>
-            <div className="stack" style={{ gap: 8, marginTop: 8 }} data-testid="diag-config-editor">
-              <p className="t-small muted">Advanced. Describes the trigger, fields, conditions and actions the build compiles. The main view needs none of this.</p>
-              <div className="field">
-                <label className="field-label" htmlFor="diag-config-item">Requirement</label>
-                <select id="diag-config-item" className="select" value={diagConfigItemId}
-                  onChange={event => {
-                    const next = event.target.value;
-                    setDiagConfigItemId(next);
-                    setDiagConfigError("");
-                    const item = scope.find(row => row.id === next);
-                    setDiagConfigDraft(JSON.stringify(item?.configuration ?? {}, null, 2));
-                  }}>
-                  <option value="">Choose a requirement</option>
-                  {scope.filter(item => item.status !== "rejected").map(item => <option key={item.id} value={item.id}>{item.title}</option>)}
-                </select>
-              </div>
-              {diagConfigItemId && (
-                <>
-                  <div className="field">
-                    <label className="field-label" htmlFor="diag-config-json">Configuration JSON</label>
-                    <textarea id="diag-config-json" className="textarea mono" rows={12} value={diagConfigDraft} onChange={event => setDiagConfigDraft(event.target.value)} />
-                  </div>
-                  {diagConfigError && <p role="alert" className="inline-error">{diagConfigError}</p>}
-                  <button type="button" className="btn btn-secondary btn-sm" style={{ alignSelf: "flex-start" }}
-                    onClick={() => {
-                      const item = scope.find(row => row.id === diagConfigItemId);
-                      if (item) void saveScopeConfiguration(item, diagConfigDraft);
-                    }}>Save configuration</button>
-                </>
-              )}
-            </div>
-          </details>
-        )}
-        <details className="disclosure" style={{ paddingTop: 12, borderTop: "1px solid var(--gray-200)" }}>
+      <DetailsSheet open={detailsOpen && Boolean(selected)} onClose={closeDetails}>
+        <section className="stack" style={{ gap: 0 }} aria-label="Status">
+          <h3 className="t-title" style={{ marginBottom: 4 }}>Status · {diagSummary}</h3>
+          <DiagRow label="Meeting" detail={selected ? `Meeting ${SESSION_LABEL[selected.status]}${join ? " · you’re connected" : ""}` : "No meeting open"} tone={selected?.status === "active" ? "ok" : "off"} status={selected?.status === "active" ? "Normal" : "Idle"} />
+          <DiagRow label="Transcript" detail={lastLine ? `${transcript.length} lines · last at ${new Date(lastLine.occurred_at).toLocaleTimeString()}` : "No lines yet"} tone={transcript.length ? "ok" : "off"} status={transcript.length ? "Normal" : "Waiting"} />
+          <DiagRow label="Voice assistant" detail={agent === "disabled" ? "Unavailable on this workspace" : `Currently ${agentLabel}`} tone={agent === "failed" ? "warn" : agent === "disabled" || agent === "off" ? "off" : "ok"} status={agent === "failed" ? "Needs attention" : humanize(agentLabel)} />
+          <DiagRow label="Build" detail={automationBuild ? `${BUILD_LABEL[automationBuild.status]}${totalChecks ? ` · ${passedChecks} of ${totalChecks} checks passed` : ""}` : "Not built yet"} tone={automationBuild?.status === "failed" ? "warn" : automationBuild?.status === "succeeded" ? "ok" : "off"} status={automationBuild?.status === "failed" ? "Needs attention" : automationBuild ? "Normal" : "Idle"} />
+          {(error || voiceError) && <DiagRow label="Last problem" detail={error || voiceError} tone="warn" status="Needs attention" />}
+        </section>
+        <details className="disclosure" open>
           <summary>Recent activity</summary>
           {events.length === 0 ? <p className="t-small muted" style={{ marginTop: 8 }}>Nothing has happened in this meeting yet.</p> : (
             <ul data-testid="activity-feed" style={{ margin: "8px 0 0", paddingLeft: 18 }} className="t-small">
@@ -1334,7 +1250,188 @@ export default function LiveWorkspace({ params }: { params: Promise<{ projectId:
             </ul>
           )}
         </details>
-      </DiagnosticsDrawer>
+        <section className="stack" style={{ gap: 12, paddingTop: 16, borderTop: "1px solid var(--gray-200)" }} aria-labelledby="h-records">
+          <h3 className="t-title" id="h-records">Handoff records</h3>
+        <div className="stack" style={{ gap: 12 }}>
+          <p className="t-small muted">Records saved from pasted notes. Approving one needs a workspace owner or admin, and doesn’t start any work by itself.</p>
+          {artifactError && <p role="alert" className="notice notice-error">{artifactError}</p>}
+          {items.length === 0 ? (
+            <p className="t-small muted">No records yet. Paste notes from the Requirements column to save one.</p>
+          ) : (
+            <ul style={{ listStyle: "none", margin: 0, padding: 0, display: "flex", flexDirection: "column", gap: 8 }}>
+              {items.map(item => (
+                <li key={item.id}>
+                  <button type="button" className="card" disabled={artifactBusy}
+                    style={{ width: "100%", textAlign: "left", flexDirection: "row", alignItems: "center", gap: 10, padding: "12px 14px", borderColor: selectedArtifact?.id === item.id ? "var(--accent)" : undefined }}
+                    onClick={() => void selectArtifact(item.id)}>
+                    {item.status === "approved" ? <StatusBadge status="approved" /> : <span className="badge badge-neutral">Waiting for approval</span>}
+                    <span style={{ fontWeight: 600, flex: "1 1 auto", minWidth: 0 }}>{item.title}</span>
+                    <span className="cap">{item.artifact_type === "decision" ? "Decision" : "Requirement"}</span>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+
+          {selectedArtifact && (
+            <article className="card" data-testid="artifact-detail">
+              <div className="card-row">
+                {selectedArtifact.status === "approved" ? <StatusBadge status="approved" /> : <span className="badge badge-neutral">Waiting for approval</span>}
+                <span className="cap">{selectedArtifact.artifact_type === "decision"
+                  ? (typeof selectedArtifact.body.kind === "string" ? (selectedArtifact.body.kind === "exclusion" ? "Scope exclusion" : selectedArtifact.body.kind === "deferred" ? "Deferred decision" : "Decision") : "Decision")
+                  : "Requirement"}</span>
+              </div>
+              <h3 className="card-title">{selectedArtifact.title}</h3>
+              {typeof selectedArtifact.body.statement === "string" && <p className="card-body">{selectedArtifact.body.statement}</p>}
+              {Array.isArray(selectedArtifact.body.evidence) && (selectedArtifact.body.evidence as { excerpt?: unknown; source_id?: unknown }[]).map((evidence, index) => (
+                <div key={index} className="quote">
+                  <p className="quote-text">“{typeof evidence.excerpt === "string" ? evidence.excerpt : "Quote unavailable"}”</p>
+                  {typeof evidence.source_id === "string" && <span className="quote-meta">From notes: {evidence.source_id}</span>}
+                </div>
+              ))}
+              {Array.isArray(selectedArtifact.body.suggested_acceptance_criteria) && selectedArtifact.body.suggested_acceptance_criteria.length > 0 && (
+                <div className="t-small"><span className="cap">Suggested acceptance criteria</span>
+                  <ul style={{ margin: "4px 0 0", paddingLeft: 18 }}>{(selectedArtifact.body.suggested_acceptance_criteria as unknown[]).map((c, i) => <li key={i}>{String(c)}</li>)}</ul>
+                </div>
+              )}
+              {selectedArtifact.status === "proposed" ? (
+                <button type="button" className="btn btn-primary btn-sm" style={{ alignSelf: "flex-start" }} aria-busy={artifactBusy} onClick={() => void approveSelectedArtifact()}>
+                  <BusyLabel busy={artifactBusy} idle={<><IconCheck />Approve record</>} working="Approving…" />
+                </button>
+              ) : (
+                <p role="status" className="btn-hint">Approved{selectedArtifact.approved_at ? ` ${new Date(selectedArtifact.approved_at).toLocaleString([], { dateStyle: "medium", timeStyle: "short" })}` : ""}.</p>
+              )}
+              {selectedArtifact.status === "approved" && selectedArtifact.artifact_type === "requirement" && (
+                <>
+                  <button type="button" className="btn btn-secondary btn-sm" style={{ alignSelf: "flex-start" }} disabled={artifactBusy} onClick={() => void createTaskFromArtifact()}>Create development task</button>
+                  {Boolean(selectedArtifact.body.automation_spec) && (
+                    <div className="stack" data-testid="automation-delivery" style={{ paddingTop: 12, borderTop: "1px solid var(--gray-200)" }}>
+                      <h4 className="t-title">Deliver the automation</h4>
+                      <p className="btn-hint" data-testid="automation-label">Sample data only. The workflow file holds no passwords or keys, and test runs go to a stand-in system, never a real customer one.</p>
+                      <div className="card-actions">
+                        <button type="button" className="btn btn-secondary btn-sm" onClick={() => void loadAutomationExport()}>Export workflow file</button>
+                        {automationExportPayload && <button type="button" className="btn btn-secondary btn-sm" onClick={downloadAutomationExport}>Download workflow file</button>}
+                      </div>
+                      <div className="field">
+                        <label className="field-label" htmlFor="sample-lead">Sample lead (JSON)</label>
+                        <textarea id="sample-lead" className="textarea mono" value={automationLead} onChange={e => setAutomationLead(e.target.value)} />
+                      </div>
+                      <button type="button" className="btn btn-secondary btn-sm" style={{ alignSelf: "flex-start" }} onClick={() => void runAutomation()}>Run with sample data</button>
+                      {automationError && <p role="alert" className="inline-error">{automationError}</p>}
+                      {automationExportText && <details className="disclosure" open><summary>Workflow file</summary><pre className="code" style={{ marginTop: 8 }}>{automationExportText}</pre></details>}
+                      {automationResult && <details className="disclosure" open><summary>Sample run result</summary><pre className="code" style={{ marginTop: 8 }}>{JSON.stringify(automationResult, null, 2)}</pre></details>}
+                    </div>
+                  )}
+                </>
+              )}
+            </article>
+          )}
+
+          <div className="stack" style={{ gap: 10, paddingTop: 8 }}>
+            <h3 className="t-title">Handoff tasks</h3>
+            <p className="btn-hint">A task is a snapshot of an approved requirement. Creating or exporting one doesn’t run any code.</p>
+            {tasks.length === 0 ? <p className="t-small muted">No handoff tasks yet. Approve a record, then create a development task from it.</p> : (
+              <ul style={{ listStyle: "none", margin: 0, padding: 0, display: "flex", flexDirection: "column", gap: 6 }}>
+                {tasks.map(task => (
+                  <li key={task.id}>
+                    <button type="button" className="btn btn-ghost btn-sm" style={{ width: "100%", justifyContent: "flex-start" }} onClick={() => void selectTask(task.id)}>
+                      <span style={{ flex: "1 1 auto", textAlign: "left", overflow: "hidden", textOverflow: "ellipsis" }}>{task.title}</span>
+                      <span className={`badge ${task.status === "ready" ? "badge-success" : "badge-neutral"}`}>{task.status === "ready" ? "Ready" : "Draft"}</span>
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+            {taskError && <p role="alert" className="inline-error">{taskError}</p>}
+            {selectedTask && (
+              <article className="card" data-testid="task-detail">
+                <div className="card-row"><span className={`badge ${selectedTask.status === "ready" ? "badge-success" : "badge-neutral"}`}>{selectedTask.status === "ready" ? "Ready for handoff" : "Needs acceptance criteria"}</span></div>
+                <h3 className="card-title">{selectedTask.title}</h3>
+                <p className="card-body">{selectedTask.objective}</p>
+                <div className="t-small"><span className="cap">Approved scope</span><p>{snapshotApprovedScope(selectedTask) ?? "The approved wording is missing from this task."}</p></div>
+                {Array.isArray(selectedTask.scope.evidence) && (selectedTask.scope.evidence as { excerpt?: string; source_id?: string }[]).map((ev, i) => (
+                  <div key={i} className="quote"><p className="quote-text">“{ev.excerpt ?? "Quote unavailable"}”</p>{ev.source_id && <span className="quote-meta">From notes: {ev.source_id}</span>}</div>
+                ))}
+                {snapshotSuggestedCriteria(selectedTask).length > 0 && <p className="btn-hint">Suggested: {snapshotSuggestedCriteria(selectedTask).join("; ")}</p>}
+                <button type="button" className="btn btn-ghost btn-sm" style={{ alignSelf: "flex-start" }} onClick={() => void selectArtifact(selectedTask.source_artifact_id)}>Open source requirement</button>
+                {selectedTask.confirmed_acceptance_criteria.length > 0 && (
+                  <div className="t-small"><span className="cap">Confirmed acceptance criteria</span>
+                    <ul style={{ margin: "4px 0 0", paddingLeft: 18 }}>{selectedTask.confirmed_acceptance_criteria.map(c => <li key={c}>{c}</li>)}</ul>
+                  </div>
+                )}
+                {selectedTask.status !== "ready" ? (
+                  <>
+                    <div className="field">
+                      <label className="field-label" htmlFor="criteria">Confirm acceptance criteria (one per line)</label>
+                      <textarea id="criteria" className="textarea" value={taskCriteria} onChange={e => setTaskCriteria(e.target.value)} />
+                    </div>
+                    <button type="button" className="btn btn-primary btn-sm" style={{ alignSelf: "flex-start" }} disabled={artifactBusy} onClick={() => void confirmCriteria()}>Confirm criteria and mark ready</button>
+                  </>
+                ) : (
+                  <>
+                    <div className="card-actions">
+                      <button type="button" className="btn btn-secondary btn-sm" onClick={() => void loadHandoff()}>Preview handoff</button>
+                      <button type="button" className="btn btn-secondary btn-sm" disabled={!taskHandoffText} onClick={() => void copyHandoff()}>Copy Markdown</button>
+                      <button type="button" className="btn btn-secondary btn-sm" disabled={!taskHandoffText} onClick={downloadHandoff}>Download Markdown</button>
+                    </div>
+                    {!taskHandoffText && <span className="btn-hint">Preview the handoff first to copy or download it.</span>}
+                    {taskHandoffText && <details className="disclosure" open><summary>Handoff preview</summary><pre className="code" style={{ marginTop: 8 }}>{taskHandoffText}</pre></details>}
+                  </>
+                )}
+              </article>
+            )}
+          </div>
+        </div>
+        </section>
+        <details className="disclosure" style={{ paddingTop: 16, borderTop: "1px solid var(--gray-200)" }}>
+          <summary>Advanced</summary>
+          <div className="stack" style={{ gap: 0, marginTop: 4 }}>
+            {compiled?.specification && (
+              <details className="disclosure" style={{ paddingTop: 12, borderTop: "1px solid var(--gray-200)" }}
+                open={specOpen} onToggle={event => setSpecOpen((event.currentTarget as HTMLDetailsElement).open)}>
+                <summary>Compiled specification</summary>
+                <pre className="mono t-small" style={{ overflowX: "auto", maxHeight: 320, marginTop: 8 }} data-testid="compiled-spec-json">{JSON.stringify(compiled.specification, null, 2)}</pre>
+              </details>
+            )}
+            {isEngineer && scope.length > 0 && (
+              <details className="disclosure" style={{ paddingTop: 12, borderTop: "1px solid var(--gray-200)" }}>
+                <summary>Structured build configuration</summary>
+                <div className="stack" style={{ gap: 8, marginTop: 8 }} data-testid="diag-config-editor">
+                  <p className="t-small muted">Advanced. Describes the trigger, fields, conditions and actions the build compiles. The main view needs none of this.</p>
+                  <div className="field">
+                    <label className="field-label" htmlFor="diag-config-item">Requirement</label>
+                    <select id="diag-config-item" className="select" value={diagConfigItemId}
+                      onChange={event => {
+                        const next = event.target.value;
+                        setDiagConfigItemId(next);
+                        setDiagConfigError("");
+                        const item = scope.find(row => row.id === next);
+                        setDiagConfigDraft(JSON.stringify(item?.configuration ?? {}, null, 2));
+                      }}>
+                      <option value="">Choose a requirement</option>
+                      {scope.filter(item => item.status !== "rejected").map(item => <option key={item.id} value={item.id}>{item.title}</option>)}
+                    </select>
+                  </div>
+                  {diagConfigItemId && (
+                    <>
+                      <div className="field">
+                        <label className="field-label" htmlFor="diag-config-json">Configuration JSON</label>
+                        <textarea id="diag-config-json" className="textarea mono" rows={12} value={diagConfigDraft} onChange={event => setDiagConfigDraft(event.target.value)} />
+                      </div>
+                      {diagConfigError && <p role="alert" className="inline-error">{diagConfigError}</p>}
+                      <button type="button" className="btn btn-secondary btn-sm" style={{ alignSelf: "flex-start" }}
+                        onClick={() => {
+                          const item = scope.find(row => row.id === diagConfigItemId);
+                          if (item) void saveScopeConfiguration(item, diagConfigDraft);
+                        }}>Save configuration</button>
+                    </>
+                  )}
+                </div>
+              </details>
+            )}
+          </div>
+        </details>
+      </DetailsSheet>
 
       {/* ---------------- Notes sheet ---------------- */}
       {notesOpen && selected && (
@@ -1412,7 +1509,7 @@ export default function LiveWorkspace({ params }: { params: Promise<{ projectId:
                       {requirement.suggested_acceptance_criteria.length > 0 && <p className="btn-hint">Suggested acceptance criteria: {requirement.suggested_acceptance_criteria.join("; ")}</p>}
                       <button type="button" className="btn btn-secondary btn-sm" style={{ alignSelf: "flex-start" }} disabled={busy} onClick={() => action(async () => {
                         await createArtifact(selected.id, "requirement", requirement.title, { statement: requirement.statement, suggested_acceptance_criteria: requirement.suggested_acceptance_criteria, evidence: requirement.evidence, automation_spec: analysis.automation_spec ?? null, provenance: { source: "text_analysis", source_id: requirement.evidence[0]?.source_id ?? null } });
-                        setItems(await artifacts(selected.id)); setNotesOpen(false); setTab("approved");
+                        setItems(await artifacts(selected.id)); setNotesOpen(false); setDetailsOpen(true);
                       })}>Save proposed requirement</button>
                     </article>
                   ))}
@@ -1424,14 +1521,14 @@ export default function LiveWorkspace({ params }: { params: Promise<{ projectId:
                       {decision.evidence.map((ev, i) => <div key={i} className="quote"><p className="quote-text">“{ev.excerpt}”</p></div>)}
                       <button type="button" className="btn btn-secondary btn-sm" style={{ alignSelf: "flex-start" }} disabled={busy} onClick={() => action(async () => {
                         await createArtifact(selected.id, "decision", decision.title, { statement: decision.statement, kind: decision.kind, evidence: decision.evidence, provenance: { source: "text_analysis", kind: decision.kind, source_id: decision.evidence[0]?.source_id ?? null } });
-                        setItems(await artifacts(selected.id)); setNotesOpen(false); setTab("approved");
+                        setItems(await artifacts(selected.id)); setNotesOpen(false); setDetailsOpen(true);
                       })}>Save proposed decision</button>
                     </article>
                   ))}
                 </div>
               )}
               <form className="stack" style={{ paddingTop: 16, borderTop: "1px solid var(--gray-200)" }}
-                onSubmit={e => { e.preventDefault(); void action(async () => { await createArtifact(selected.id, kind, title); setTitle(""); setItems(await artifacts(selected.id)); setNotesOpen(false); setTab("approved"); }); }}>
+                onSubmit={e => { e.preventDefault(); void action(async () => { await createArtifact(selected.id, kind, title); setTitle(""); setItems(await artifacts(selected.id)); setNotesOpen(false); setDetailsOpen(true); }); }}>
                 <h3 className="t-title">Or add one by hand</h3>
                 <div className="field">
                   <label className="field-label" htmlFor="draft-type">Type</label>
