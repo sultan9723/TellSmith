@@ -1,6 +1,7 @@
 import baseConfig from "./playwright.config";
 
-export default {
+const regressionConfig = {
   ...baseConfig,
   webServer: [],
 };
+export default regressionConfig;
