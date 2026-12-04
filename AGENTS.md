@@ -101,3 +101,8 @@ Before reporting completion:
 4. Report exact commands/results and any unverified runtime behavior.
 5. Preserve existing artifacts, approvals, task handoffs, migrations, and
    customer data.
+
+## Shared regression check
+
+After any feature, bug fix, or refactor, run the `regression-check` skill
+before reporting the work as done.

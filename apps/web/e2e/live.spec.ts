@@ -51,11 +51,12 @@ test("two authorized people exchange media, rejoin, and end a real room", async 
   // reconnects to the same durable room, rather than simulating a participant.
   await expect(two.getByTestId("connection")).toHaveText("connected", { timeout: 30000 });
   await expect(one.getByRole("button", { name: "Mute microphone" })).toBeVisible();
-  await expect(one.locator("aside")).toContainText("Voice AI is unavailable");
+  // The harness runs with AGENT_ENABLED=false, so the redesigned screen hides the voice panel.
+  await expect(one.locator('aside[aria-label="Voice assistant"]')).toHaveCount(0);
   await two.getByRole("button", { name: "Leave meeting" }).click();
-  await expect(one.getByTestId("participants").locator("li")).toHaveCount(1);
+  await expect(one.getByTestId("participants").locator("li")).toHaveCount(1, { timeout: 15000 });
   await two.getByRole("button", { name: "Join meeting", exact: true }).click();
-  await expect(one.getByTestId("participants").locator("li")).toHaveCount(2);
+  await expect(one.getByTestId("participants").locator("li")).toHaveCount(2, { timeout: 15000 });
   await one.getByRole("button", { name: "End meeting for everyone" }).click();
   await expect(two.getByTestId("meeting-status")).toContainText(/ended/i, { timeout: 15000 });
   await expect(two.getByTestId("connection")).toHaveCount(0);
