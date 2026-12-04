@@ -5,6 +5,7 @@ from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from app.auth import hash_password, verify_password, require_membership
 from app.main import app
+from app.config import Settings
 
 client = TestClient(app)
 
@@ -35,3 +36,7 @@ def test_unprivileged_member_cannot_create_project():
     with pytest.raises(HTTPException) as error:
         require_membership(FakeDB(), SimpleNamespace(id=uuid.uuid4()), uuid.uuid4(), {"owner", "admin", "engineer"})
     assert error.value.status_code == 403
+
+def test_cors_wildcard_is_rejected_with_credentials_enabled():
+    with pytest.raises(ValueError, match="explicit origins"):
+        Settings(cors_origins="*")

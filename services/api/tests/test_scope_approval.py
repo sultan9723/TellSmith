@@ -63,7 +63,7 @@ def test_locked_item_approves_once_and_records_the_attestation(monkeypatch):
         _bind_engineer(client, headers, session)
         _line(client, headers, session, "approve-1", "Route NA leads to north-america.")
         item = client.post(f"/api/v1/live-sessions/{session['id']}/scope-items", json={
-            "title": "Regional routing", "body": "Route NA leads to north-america.", "evidence_line_ids": ["approve-1"],
+            "title": "Regional routing", "body": "Route NA leads to north-america.", "evidence_line_ids": ["approve-1"], "configuration": _config(),
         }, headers=headers).json()
         me = client.get("/api/v1/auth/me").json()["id"]
 
@@ -95,7 +95,7 @@ def test_approving_a_proposed_item_locks_its_wording_in_one_action(monkeypatch):
         _bind_engineer(client, headers, session)
         _line(client, headers, session, "state-1", "Route NA leads to north-america.")
         proposed = client.post(f"/api/v1/live-sessions/{session['id']}/scope-items", json={
-            "title": "Still proposed", "body": "Route NA leads.", "evidence_line_ids": ["state-1"],
+            "title": "Still proposed", "body": "Route NA leads.", "evidence_line_ids": ["state-1"], "configuration": _config(),
         }, headers=headers).json()
         assert proposed["status"] == "proposed"
 
@@ -123,6 +123,20 @@ def test_rejected_items_cannot_be_approved(monkeypatch):
         assert rejected.status_code == 409
         assert "re-proposed" in rejected.json()["detail"]
         assert "scope.item.approved" not in _event_types(client, session)
+
+
+def test_locked_question_item_is_refused_as_not_buildable(monkeypatch):
+    monkeypatch.setattr("app.live_routes.get_settings", lambda: Settings(livekit_url="http://livekit", livekit_api_key="test-livekit-key", livekit_api_secret="test-only-livekit-secret-1234567890"))
+    monkeypatch.setattr("app.live_routes.call_media", lambda *args, **kwargs: None)
+    with TestClient(app) as client:
+        headers, _, _, session = _account(client, "approve-question")
+        _bind_engineer(client, headers, session, device="question-device")
+        item = client.post(f"/api/v1/live-sessions/{session['id']}/scope-items", headers=headers,
+                           json={"kind": "question", "title": "Open question", "body": "What are we discussing?"}).json()
+        assert client.post(f"/api/v1/scope-items/{item['id']}/lock", headers=headers).status_code == 200
+        refused = client.post(f"/api/v1/scope-items/{item['id']}/approve", headers=headers)
+        assert refused.status_code == 409
+        assert "cannot approve this item" in refused.json()["detail"].lower()
 
 
 def test_needs_evidence_item_cannot_be_approved(monkeypatch):
