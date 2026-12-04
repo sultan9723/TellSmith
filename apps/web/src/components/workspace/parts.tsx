@@ -1,23 +1,23 @@
 "use client";
 
-import { useId, useState, type KeyboardEvent, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { StatusBadge, type ReqStatus } from "@/components/ui/primitives";
-import { IconAlert, IconBack, IconBolt, IconBranch, IconChevronUp, IconList, IconPlay, IconPulse } from "@/components/ui/icons";
+import { IconAlert, IconChevronUp, IconPulse, IconX } from "@/components/ui/icons";
 
 /* ---------------- Transcript ---------------- */
 
 export type TranscriptLineView = { key: string; time: string; text: string; domId: string };
 export type TranscriptGroupView = { key: string; name: string; role: string; initials: string; you?: boolean; lines: TranscriptLineView[] };
 
+/** Consecutive lines grouped under one speaker name. No avatars: the name is enough. */
 export function TranscriptGroups({ groups, activeKey, lineTestId }: { groups: TranscriptGroupView[]; activeKey: string | null; lineTestId?: string }) {
   return (
     <>
       {groups.map(group => (
         <div className="t-group" key={group.key}>
           <div className="t-group-head">
-            <span className={group.you ? "avatar avatar-you" : "avatar"} aria-hidden>{group.initials}</span>
-            <span className="t-name">{group.name}</span>
-            <span className="cap">{group.role}</span>
+            <span className="t-name" data-you={group.you ? "true" : undefined}>{group.name}</span>
+            {group.role && <span className="cap">{group.role}</span>}
           </div>
           {group.lines.map(line => (
             <div className="t-line" key={line.key} id={line.domId} data-active={activeKey === line.key} data-testid={lineTestId}>
@@ -66,28 +66,40 @@ export function ReqTabs<T extends string>({ tabs, value, onChange, label, panelI
   );
 }
 
-/* ---------------- Secondary actions ---------------- */
+/* ---------------- Menus ---------------- */
 
-export type OverflowAction = { key: string; label: string; onSelect: () => void; danger?: boolean };
+export type OverflowAction = { key: string; label: string; onSelect: () => void; danger?: boolean; className?: string; disabled?: boolean };
 
-/** Secondary card actions behind a "..." button, so each card has one primary action. */
-export function OverflowMenu({ actions, label }: { actions: OverflowAction[]; label: string }) {
+/**
+ * Secondary actions behind a button ("…" by default). Closes on Escape, on a
+ * click outside, and after an item is chosen.
+ */
+export function OverflowMenu({ actions, label, trigger, triggerClassName = "btn btn-ghost btn-sm", align = "right" }: {
+  actions: OverflowAction[]; label: string; trigger?: ReactNode; triggerClassName?: string; align?: "left" | "right";
+}) {
   const [open, setOpen] = useState(false);
   const panelId = useId();
+  const rootRef = useRef<HTMLSpanElement>(null);
+  const buttonRef = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (event: MouseEvent) => { if (rootRef.current && !rootRef.current.contains(event.target as Node)) setOpen(false); };
+    const onKey = (event: globalThis.KeyboardEvent) => { if (event.key === "Escape") { setOpen(false); buttonRef.current?.focus(); } };
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onKey);
+    return () => { document.removeEventListener("mousedown", onDown); document.removeEventListener("keydown", onKey); };
+  }, [open]);
   if (!actions.length) return null;
   return (
-    <span className="overflow" style={{ position: "relative", display: "inline-flex" }}>
-      <button type="button" className="btn btn-ghost btn-sm" aria-haspopup="menu" aria-expanded={open}
-        aria-controls={panelId} aria-label={label} onClick={() => setOpen(value => !value)}>&#8230;</button>
+    <span className="overflow" ref={rootRef}>
+      <button ref={buttonRef} type="button" className={triggerClassName} aria-haspopup="menu" aria-expanded={open}
+        aria-controls={panelId} aria-label={trigger ? undefined : label} title={trigger ? undefined : label}
+        onClick={() => setOpen(value => !value)}>{trigger ?? <span aria-hidden>&#8230;</span>}</button>
       {open && (
-        <span id={panelId} role="menu" className="overflow-menu"
-          style={{ position: "absolute", top: "100%", right: 0, zIndex: 20, display: "flex", flexDirection: "column",
-                   minWidth: 160, padding: 4, borderRadius: 8, background: "var(--surface, #fff)",
-                   border: "1px solid var(--gray-300, #d4d4d4)", boxShadow: "0 6px 20px rgba(0,0,0,0.12)" }}
-          onMouseLeave={() => setOpen(false)}>
+        <span id={panelId} role="menu" aria-label={label} className="overflow-menu" data-align={align}>
           {actions.map(action => (
-            <button key={action.key} type="button" role="menuitem" className="btn btn-ghost btn-sm"
-              style={{ justifyContent: "flex-start", color: action.danger ? "var(--danger-text, #b4232a)" : undefined }}
+            <button key={action.key} type="button" role="menuitem" disabled={action.disabled}
+              className={`overflow-item${action.danger ? " overflow-item-danger" : ""}${action.className ? ` ${action.className}` : ""}`}
               onClick={() => { setOpen(false); action.onSelect(); }}>{action.label}</button>
           ))}
         </span>
@@ -111,49 +123,50 @@ export function NeedsEvidencePill({ count }: { count: number }) {
 
 export type QuoteView = { text: string; speaker: string; role: string; time: string; active: boolean; onShow?: () => void };
 
+/** A quote with a grey rule on the left, then "Client · 06:15 · Show in transcript". */
 export function QuoteBlock({ quote }: { quote: QuoteView }) {
-  const meta = (
-    <span className="quote-meta">
-      <span className="quote-who">{quote.speaker}</span>
-      {[quote.role, quote.time].filter(Boolean).map(part => <span key={part}>· {part}</span>)}
-      {quote.onShow && (
-        <span className="quote-link">{quote.active ? "Shown in transcript" : "Show in transcript"}<IconBack size={12} /></span>
-      )}
-    </span>
-  );
-  if (!quote.onShow) {
-    return <div className="quote"><p className="quote-text">“{quote.text}”</p>{meta}</div>;
-  }
   return (
-    <button type="button" className="quote" aria-pressed={quote.active} onClick={quote.onShow}>
-      <span className="quote-text">“{quote.text}”</span>
-      {meta}
-    </button>
+    <div className="quote" data-active={quote.active ? "true" : undefined}>
+      <p className="quote-text">“{quote.text}”</p>
+      <span className="quote-meta">
+        <span>{[quote.speaker, quote.role, quote.time].filter(Boolean).join(" · ")}</span>
+        {quote.onShow && (
+          <>
+            <span aria-hidden>·</span>
+            <button type="button" className="quote-link" aria-pressed={quote.active} onClick={quote.onShow}>
+              {quote.active ? "Shown in transcript" : "Show in transcript"}
+            </button>
+          </>
+        )}
+      </span>
+    </div>
   );
 }
 
+/**
+ * A requirement. Only exceptions get a chip (needs evidence, open question):
+ * the tab already says whether it is to review or approved.
+ */
 export function RequirementCard({ status, time, eyebrow, title, body, quote, missing, children, footer }: {
   status: ReqStatus; time?: string; eyebrow?: string; title: ReactNode; body?: string;
   quote?: QuoteView | null; missing?: ReactNode; children?: ReactNode; footer?: ReactNode;
 }) {
+  const chip = status === "evidence" ? <StatusBadge status={status} /> : null;
+  // Drafted questions often repeat the title as the body; show it once.
+  const plain = (value: string) => value.trim().toLowerCase().replace(/[\s.?!:]+$/, "");
+  const repeatsTitle = Boolean(body && typeof title === "string" && plain(body) === plain(title));
   return (
-    <article className="card">
-      <div className="card-row">
-        <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-          <StatusBadge status={status} />
-          {eyebrow && <span className="cap">{eyebrow}</span>}
-        </span>
-        {time && <span className="cap tnum">{time}</span>}
-      </div>
-      <h3 className="card-title">{title}</h3>
-      {body && <p className="card-body">{body}</p>}
-      {quote && <QuoteBlock quote={quote} />}
-      {!quote && missing && (
-        <div className="missing">
-          <IconAlert size={16} style={{ flexShrink: 0, marginTop: 1, color: "var(--warning)" }} />
-          <span>{missing}</span>
+    <article className="card req-card">
+      {(chip || eyebrow) && (
+        <div className="card-row" style={{ justifyContent: "flex-start" }}>
+          {chip}
+          {eyebrow && <span className="badge badge-neutral">{eyebrow}</span>}
         </div>
       )}
+      <h3 className="card-title">{title}</h3>
+      {body && !repeatsTitle && <p className="card-body">{body}</p>}
+      {quote && <QuoteBlock quote={quote} />}
+      {!quote && missing && <p className="missing">{missing}{time ? ` · ${time}` : ""}</p>}
       {children}
       {footer}
     </article>
@@ -162,19 +175,14 @@ export function RequirementCard({ status, time, eyebrow, title, body, quote, mis
 
 /* ---------------- Readiness ---------------- */
 
-export function Readiness({ title, approved, total, segments, summary, children, noun = "approved" }: {
-  title: string; approved: number; total: number; segments: ("ok" | "wait" | "warn")[]; summary: string; children?: ReactNode; noun?: string;
+/** One readiness line, e.g. "3 of 10 approved · Ready to build". No progress bar. */
+export function Readiness({ title, approved, total, summary, children, noun = "approved" }: {
+  title: string; approved: number; total: number; segments?: ("ok" | "wait" | "warn")[]; summary?: string; children?: ReactNode; noun?: string;
 }) {
+  const line = total === 0 ? (summary ?? title) : [`${approved} of ${total} ${noun}`, title].filter(Boolean).join(" · ");
   return (
-    <div className="ws-section" style={{ gap: 10 }}>
-      <div style={{ display: "flex", alignItems: "baseline", gap: 8 }}>
-        <span style={{ fontSize: 13, fontWeight: 600 }}>{title}</span>
-        <span className="cap tnum" style={{ marginLeft: "auto" }}>{approved} of {total} {noun}</span>
-      </div>
-      <div className="segbar" role="img" aria-label={`${approved} of ${total} requirements ${noun}`}>
-        {segments.length === 0 ? <span /> : segments.map((s, i) => <span key={i} className={s === "ok" ? "seg-ok" : s === "warn" ? "seg-warn" : ""} />)}
-      </div>
-      <span className="btn-hint">{summary}</span>
+    <div className="ws-section" style={{ gap: 12 }}>
+      <p className="readiness tnum">{line}</p>
       {children}
     </div>
   );
@@ -203,49 +211,43 @@ function StepView({ step }: { step: FlowStep }) {
         )}
       </div>
       {step.detail && <span className="step-detail">{step.detail}</span>}
-      {step.quote && step.onFrom && (
-        <button type="button" className="step-quote" onClick={step.onFrom} title="Jump to this line in the transcript">
-          <span className="step-quote-text">&ldquo;{step.quote}&rdquo;</span>
-          <span className="step-from-meta">{step.from ? `Said at ${step.from}` : "Show in transcript"}<IconBack size={12} /></span>
-        </button>
+      {step.quote && (
+        <span className="step-quote">
+          <span className="step-quote-text">“{step.quote}”</span>
+          {step.onFrom && <button type="button" className="step-from" onClick={step.onFrom} title="Jump to this line in the transcript">{step.from ?? "Show in transcript"}</button>}
+        </span>
       )}
-      {step.quote && !step.onFrom && <span className="step-quote"><span className="step-quote-text">&ldquo;{step.quote}&rdquo;</span></span>}
       {!step.quote && step.onFrom && step.from && <button type="button" className="step-from" onClick={step.onFrom}>Said at {step.from}</button>}
-      {!step.quote && step.state === "on" && <span className="step-detail muted">No quote recorded for this step.</span>}
     </div>
   );
 }
 
-function Stage({ icon, label, rail, children }: { icon: ReactNode; label: string; rail: boolean; children: ReactNode }) {
+function Stage({ label, children }: { label: string; children: ReactNode }) {
   return (
     <div className="flow-stage">
-      <div className="flow-icon">{icon}</div>
       <span className="flow-label">{label}</span>
-      <div className="flow-rail">{rail && <span />}</div>
       <div className="flow-steps">{children}</div>
     </div>
   );
 }
 
 function StageEmpty({ text }: { text: string }) {
-  return <div className="step" data-state="pending"><span className="step-detail">{text}</span></div>;
+  return <p className="flow-empty">{text}</p>;
 }
 
+/** Trigger, Fields, Conditions, Actions in plain words. With nothing at all, one line. */
 export function FlowPreview({ trigger, fields, conditions, actions }: { trigger: FlowStep[]; fields?: FlowStep[]; conditions: FlowStep[]; actions: FlowGroup[] }) {
   const actionCount = actions.reduce((n, g) => n + g.steps.length, 0);
+  if (trigger.length + (fields?.length ?? 0) + conditions.length + actionCount === 0) {
+    return <StageEmpty text="Fills in as requirements are approved." />;
+  }
   return (
-    <div style={{ display: "flex", flexDirection: "column" }}>
-      <Stage icon={<IconBolt />} label="Trigger" rail>
-        {trigger.length ? trigger.map(s => <StepView key={s.key} step={s} />) : <StageEmpty text="No trigger agreed yet." />}
-      </Stage>
-      <Stage icon={<IconList />} label="Fields" rail>
-        {fields?.length ? fields.map(s => <StepView key={s.key} step={s} />) : <StageEmpty text="No fields agreed yet." />}
-      </Stage>
-      <Stage icon={<IconBranch />} label="Conditions" rail>
-        {conditions.length ? conditions.map(s => <StepView key={s.key} step={s} />) : <StageEmpty text="No conditions. Every request continues." />}
-      </Stage>
-      <Stage icon={<IconPlay />} label="Actions" rail={false}>
-        {actionCount === 0 ? <StageEmpty text="No actions agreed yet." /> : actions.map(group => (
+    <div className="flow">
+      <Stage label="Trigger">{trigger.length ? trigger.map(s => <StepView key={s.key} step={s} />) : <StageEmpty text="No trigger yet" />}</Stage>
+      <Stage label="Fields">{fields?.length ? fields.map(s => <StepView key={s.key} step={s} />) : <StageEmpty text="No fields yet" />}</Stage>
+      <Stage label="Conditions">{conditions.length ? conditions.map(s => <StepView key={s.key} step={s} />) : <StageEmpty text="No conditions yet" />}</Stage>
+      <Stage label="Actions">
+        {actionCount === 0 ? <StageEmpty text="No actions yet" /> : actions.map(group => (
           <div key={group.key} style={{ display: "flex", flexDirection: "column", gap: 8 }}>
             {group.label && <span className="flow-group-label" data-active={group.active ?? true}>{group.label}</span>}
             {group.steps.map(s => <StepView key={s.key} step={s} />)}
@@ -256,7 +258,32 @@ export function FlowPreview({ trigger, fields, conditions, actions }: { trigger:
   );
 }
 
-/* ---------------- Diagnostics drawer ---------------- */
+/* ---------------- Details sheet (live call) ---------------- */
+
+/** Side sheet opened from the top bar's "…" menu. Replaces the always-visible diagnostics bar. */
+export function DetailsSheet({ open, onClose, children }: { open: boolean; onClose: () => void; children: ReactNode }) {
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (event: globalThis.KeyboardEvent) => { if (event.key === "Escape") onClose(); };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [open, onClose]);
+  if (!open) return null;
+  return (
+    <>
+      <div className="sheet-backdrop" onClick={onClose} />
+      <div className="sheet" role="dialog" aria-modal="true" aria-labelledby="h-details">
+        <div className="sheet-head">
+          <h2 id="h-details" className="t-title">Details</h2>
+          <button type="button" className="btn btn-ghost btn-sm" style={{ marginLeft: "auto" }} aria-label="Close" onClick={onClose}><IconX /></button>
+        </div>
+        <div className="sheet-body" role="region" aria-label="Diagnostics">{children}</div>
+      </div>
+    </>
+  );
+}
+
+/* ---------------- Diagnostics drawer (landing-page demo only) ---------------- */
 
 export function DiagnosticsDrawer({ summary, tone, children }: { summary: string; tone: "ok" | "warn" | "off"; children: ReactNode }) {
   const [open, setOpen] = useState(false);

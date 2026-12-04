@@ -44,16 +44,17 @@ test("locked configuration to build results (fixture transport, not n8n)", async
   expect(build.status).toBe("queued");
   const duplicate = await post(`/live-sessions/${session.id}/automation-builds`, { scope_item_ids: [item.id], idempotency_key: "different-click" });
   expect(duplicate.id).toBe(build.id);
-  await expect(page.getByTestId("scope-build")).toContainText("Build succeeded", { timeout: 20000 });
+  await expect(page.getByTestId("scope-build")).toContainText("Build passed", { timeout: 20000 });
   const saved = await (await context.request.get(`${api}/automation-builds/${build.id}`)).json();
   expect(Object.keys(saved.test_results)).toHaveLength(5);
   for (const result of Object.values(saved.test_results) as { verdict: string; evidence_kind: string }[]) {
     expect(result.verdict).toBe("passed");
     expect(result.evidence_kind).toBe("fixture");
   }
-  await expect(page.getByTestId("working-preview")).toContainText("Run automation preview", { timeout: 10000 });
-  await page.getByLabel("Preview lead JSON").fill('{"name":"Ada","email":"ada@example.com","region":"NA"}');
-  await page.getByRole("button", { name: "Run automation preview", exact: true }).click();
+  await expect(page.getByTestId("working-preview")).toContainText("Run test", { timeout: 10000 });
+  await page.getByTestId("working-preview").getByText("Advanced", { exact: true }).click();
+  await page.getByLabel("Sample lead as JSON").fill('{"name":"Ada","email":"ada@example.com","region":"NA"}');
+  await page.getByRole("button", { name: "Run test", exact: true }).click();
   await expect(page.getByTestId("preview-results")).toContainText("fixture-valid_na", { timeout: 10000 });
   // The generated bundle is loaded by the page's persisted-build refresh;
   // reload here also verifies the code-backed preview survives navigation.
@@ -109,10 +110,12 @@ test("text to persisted approved requirement and immutable Markdown handoff", as
   const project = await post(`/organizations/${org.id}/projects`, { name: "Text handoff", slug: "text" });
   const session = await post(`/projects/${project.id}/live-sessions`);
   await page.goto(`/workspace/live/${project.id}?session=${session.id}`);
-  await expect(page.locator("aside")).toContainText("Voice AI is unavailable");
+  // Voice AI is unavailable in the harness, so the voice assistant panel is hidden.
+  await expect(page.locator("aside[aria-label=\"Voice assistant\"]")).toHaveCount(0);
   await expect(page.locator("main").getByRole("alert")).toHaveCount(0);
   const statement = "Only export approved records. Customers must not be required to use SSO.";
-  await page.getByRole("button", { name: "Paste notes" }).click();
+  await page.getByRole("button", { name: "Add", exact: true }).click();
+  await page.getByRole("menuitem", { name: "Paste notes" }).click();
   await page.getByLabel("Conversation text").fill(statement);
   await page.getByLabel("Source identifier (optional)").fill("mvp-notes");
   const submitted = page.waitForResponse(response => response.url().endsWith("/text-analysis") && response.request().method() === "POST");
@@ -173,7 +176,8 @@ test("approved lead automation exports and records controlled mock evidence", as
   const session = await post(`/projects/${project.id}/live-sessions`);
   await page.goto(`/workspace/live/${project.id}?session=${session.id}`);
   const notes = "Inbound lead arrives by webhook. Validate name, email, and region. Route NA leads to north-america and update the mock CRM. Record failures.";
-  await page.getByRole("button", { name: "Paste notes" }).click();
+  await page.getByRole("button", { name: "Add", exact: true }).click();
+  await page.getByRole("menuitem", { name: "Paste notes" }).click();
   await page.getByLabel("Conversation text").fill(notes);
   await page.getByLabel("Source identifier (optional)").fill("lead-notes");
   await page.getByRole("button", { name: "Draft requirements" }).click();

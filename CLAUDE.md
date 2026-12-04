@@ -5,3 +5,8 @@ shares. It is imported below so Claude Code loads it automatically. Edit
 AGENTS.md, not this file.
 
 @AGENTS.md
+
+## Shared regression check
+
+After any feature, bug fix, or refactor, run the `regression-check` skill
+before reporting the work as done.
