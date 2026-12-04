@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, MotionConfig, motion, useReducedMotion } from "framer-motion";
-import { LogoMark, IconCheck, IconList, IconLock, IconScreen, IconX } from "@/components/ui/icons";
+import { LogoMark, IconCheck, IconList, IconLock, IconScreen, IconSpinner, IconX } from "@/components/ui/icons";
 import { EmptyState, type ReqStatus } from "@/components/ui/primitives";
 import {
   DiagRow, DiagnosticsDrawer, FlowPreview, Readiness, ReqTabs, RequirementCard,
@@ -11,12 +11,14 @@ import {
 } from "./parts";
 import { PlayerControls, ProgressLine, StreamedText, type PlayerMode } from "./demo-motion";
 import { useStoryPlayer } from "./demo-player";
-import { buildStory, type StoryState } from "./demo-story";
+import { BuildRun } from "./demo-build";
+import { buildStepDelay, buildStory, nextBuild, type Build, type StoryState } from "./demo-story";
 
 /*
  * A recorded sample call. Everything on this screen is local state; nothing is sent anywhere.
  * On /demo the call plays by itself (see demo-story.ts). Any click takes over: the call
- * pauses where it is and the visitor drives. On the landing page (`still`) it is a frozen frame.
+ * pauses where it is and the visitor drives. On the landing page it is a frame inside the hero:
+ * `ambient` plays the story on a loop while it is on screen; `still` is a frozen frame.
  */
 
 type Person = { name: string; role: string; short: string; initials: string; you?: boolean };
@@ -90,10 +92,11 @@ type View = {
   reqs: Record<string, ReqState & { line: string | null }>;
   pressing: string | null;
   dropped: string | null;
+  build: Build;
 };
 
 const STILL_VIEW: View = {
-  lines: LINES.length, active: "l5", tab: "approved", pressing: null, dropped: null,
+  lines: LINES.length, active: "l5", tab: "approved", pressing: null, dropped: null, build: { phase: "idle", cases: 0 },
   reqs: Object.fromEntries(REQS.map(r => [r.id, { ...INITIAL[r.id], line: r.line }])),
 };
 
@@ -102,25 +105,46 @@ function viewFromStory(s: StoryState): View {
   for (const [id, r] of Object.entries(s.reqs)) {
     reqs[id] = { status: r.status, line: r.line, approvedText: r.status === "approved" ? "Approved by the client on the call" : undefined };
   }
-  return { lines: s.lines, active: s.active, tab: s.tab, reqs, pressing: s.pressing, dropped: s.notice };
+  return { lines: s.lines, active: s.active, tab: s.tab, reqs, pressing: s.pressing, dropped: s.notice, build: s.build };
 }
 
-/** Scroll a column so the element sits in the middle, without moving the page. */
+/**
+ * Scroll a column so the element sits in the middle, without moving the page.
+ * The landing-page frame is scaled with a CSS transform, so measure in the column's own pixels.
+ */
 function centerIn(container: HTMLElement, el: HTMLElement) {
   const c = container.getBoundingClientRect();
   const e = el.getBoundingClientRect();
-  container.scrollTo({ top: container.scrollTop + (e.top - c.top) - (c.height - e.height) / 2, behavior: "smooth" });
+  const k = container.clientHeight ? c.height / container.clientHeight : 1;
+  const offset = (e.top - c.top) / k - (container.clientHeight - e.height / k) / 2;
+  container.scrollTo({ top: container.scrollTop + offset, behavior: "smooth" });
 }
 
-export function DemoWorkspace({ still = false }: { still?: boolean }) {
+export function DemoWorkspace({ still = false, ambient = false }: { still?: boolean; ambient?: boolean }) {
   const reduce = useReducedMotion() ?? false;
-  const player = useStoryPlayer(EVENTS, { enabled: !still, reducedMotion: reduce });
+  const rootRef = useRef<HTMLDivElement>(null);
+  // Ambient: show the frozen frame until the hero is on screen, then play the call on a loop while it stays visible.
+  const [visible, setVisible] = useState(false);
+  const [started, setStarted] = useState(false);
+  useEffect(() => {
+    if (!ambient || !rootRef.current) return;
+    const observer = new IntersectionObserver(([entry]) => {
+      setVisible(entry.isIntersecting);
+      if (entry.isIntersecting) setStarted(true);
+    }, { threshold: 0.35 });
+    observer.observe(rootRef.current);
+    return () => observer.disconnect();
+  }, [ambient]);
+  const showStill = still || (ambient && (!started || reduce));
+  const interactive = !still && !ambient;
+
+  const player = useStoryPlayer(EVENTS, { enabled: !showStill && (!ambient || visible), reducedMotion: reduce && !ambient, loop: ambient });
   // `manual` is the visitor's own copy of the screen once they click anything.
-  const [manual, setManual] = useState<View | null>(still ? STILL_VIEW : null);
+  const [manual, setManual] = useState<View | null>(null);
   const [sample, setSample] = useState<"small" | "large">("large");
   const storyView = useMemo(() => viewFromStory(player.state), [player.state]);
-  const view = manual ?? storyView;
-  const driving = !still && manual === null;
+  const view = showStill ? STILL_VIEW : manual ?? storyView;
+  const driving = !showStill && manual === null;
 
   const transcriptRef = useRef<HTMLDivElement>(null);
   const reqsRef = useRef<HTMLDivElement>(null);
@@ -132,6 +156,16 @@ export function DemoWorkspace({ still = false }: { still?: boolean }) {
   const setReq = (id: string, patch: Partial<ReqState>) => edit(v => ({ ...v, reqs: { ...v.reqs, [id]: { ...v.reqs[id], ...patch } } }));
   const focusLine = (lineId: string) => edit(v => ({ ...v, active: lineId }));
   const replay = () => { setManual(null); player.replay(); };
+  const sendToBuild = () => edit(v => ({ ...v, build: { phase: "compiling", cases: 0 } }));
+
+  // When the visitor starts a build themselves, step it forward on a timer.
+  useEffect(() => {
+    if (!manual || showStill) return;
+    const { phase } = manual.build;
+    if (phase !== "compiling" && phase !== "testing") return;
+    const timer = window.setTimeout(() => setManual(m => (m ? { ...m, build: nextBuild(m.build) } : m)), buildStepDelay(manual.build));
+    return () => window.clearTimeout(timer);
+  }, [manual, showStill]);
 
   const groups = useMemo(() => {
     const out: { key: string; name: string; role: string; you?: boolean; lines: (typeof STORY_LINES)[number][] }[] = [];
@@ -163,6 +197,8 @@ export function DemoWorkspace({ still = false }: { still?: boolean }) {
     ...Array(approvedN).fill("ok"), ...Array(waitingN).fill("wait"), ...Array(evidenceN).fill("warn"),
   ];
   const summaryParts = [waitingN && `${waitingN} waiting for the client`, evidenceN && `${evidenceN} need${evidenceN === 1 ? "s" : ""} evidence`].filter(Boolean);
+  const buildPhase = view.build.phase;
+  const building = buildPhase === "compiling" || buildPhase === "testing";
   const readinessSummary = live.length === 0 ? "Requirements appear here as the call goes on."
     : canSend ? "Every requirement is approved by the client."
     : summaryParts.join(" · ") || "Listening for more requirements.";
@@ -213,30 +249,30 @@ export function DemoWorkspace({ still = false }: { still?: boolean }) {
 
   // Follow the call: new lines scroll into view, and so does the line a requirement quotes.
   useEffect(() => {
-    if (still || manual) return;
+    if (showStill || manual) return;
     const el = transcriptRef.current;
     if (el && view.lines > prevLines.current) el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
     prevLines.current = view.lines;
-  }, [still, manual, view.lines]);
+  }, [showStill, manual, view.lines]);
   useEffect(() => {
-    if (still || !view.active) return;
+    if (showStill || !view.active) return;
     const container = transcriptRef.current;
     const el = document.getElementById(`demo-line-${view.active}`);
     if (container && el) centerIn(container, el);
-  }, [still, view.active]);
+  }, [showStill, view.active]);
   useEffect(() => {
-    if (still || manual) return;
+    if (showStill || manual) return;
     const el = reqsRef.current;
     if (el && cards.length > prevCards.current) el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
     prevCards.current = cards.length;
-  }, [still, manual, cards.length]);
+  }, [showStill, manual, cards.length]);
   useEffect(() => {
-    if (!still) reqsRef.current?.scrollTo({ top: 0 });
-  }, [still, tab]);
+    if (!showStill) reqsRef.current?.scrollTo({ top: 0 });
+  }, [showStill, tab]);
 
   return (
     <MotionConfig reducedMotion="user">
-    <div className="ws">
+    <div className="ws" ref={rootRef}>
       <header className="ws-top" style={{ position: "relative" }}>
         <Link href="/" aria-label="TellSmith home" style={{ display: "flex" }}><LogoMark /></Link>
         <nav aria-label="Breadcrumb" className="ws-crumbs">
@@ -246,7 +282,7 @@ export function DemoWorkspace({ still = false }: { still?: boolean }) {
         </nav>
         <span className="badge badge-outline"><span className="dot dot-live" />Live · <span className="tnum">12:48</span></span>
         <div className="ws-top-actions">
-          {!still && <PlayerControls mode={mode} onPlay={player.play} onPause={player.pause} onReplay={replay} onSkip={player.skip} />}
+          {interactive && <PlayerControls mode={mode} onPlay={player.play} onPause={player.pause} onReplay={replay} onSkip={player.skip} />}
           <div style={{ display: "flex", alignItems: "center", gap: 4 }} aria-label="3 people on the call" role="img">
             <span className="avatar" title="Dana Ortiz">DO</span>
             <span className="avatar" title="Priya Shah">PS</span>
@@ -255,7 +291,7 @@ export function DemoWorkspace({ still = false }: { still?: boolean }) {
           <button type="button" className="btn btn-secondary btn-sm"><IconScreen />Show to client</button>
           <Link href="/" className="btn btn-danger-outline btn-sm">Leave demo</Link>
         </div>
-        {!still && <ProgressLine fraction={player.total ? player.step / player.total : 0} />}
+        {interactive && <ProgressLine fraction={player.total ? player.step / player.total : 0} />}
       </header>
       <p className="sr-only" role="status" aria-live="polite">{announcement}</p>
 
@@ -269,7 +305,7 @@ export function DemoWorkspace({ still = false }: { still?: boolean }) {
           <div className="ws-col-body" ref={transcriptRef} style={{ paddingLeft: 12, paddingRight: 12 }}>
             {view.lines === 0 && <p className="cap" style={{ padding: "16px 8px" }}>The call is starting…</p>}
             {groups.map(group => (
-              <motion.div className="t-group" key={group.key} initial={still ? false : { opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.3, ease: [0.22, 1, 0.36, 1] }}>
+              <motion.div className="t-group" key={group.key} initial={showStill ? false : { opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.3, ease: [0.22, 1, 0.36, 1] }}>
                 <div className="t-group-head">
                   <span className="t-name" data-you={group.you ? "true" : undefined}>{group.name}</span>
                   {group.role && <span className="cap">{group.role}</span>}
@@ -277,18 +313,18 @@ export function DemoWorkspace({ still = false }: { still?: boolean }) {
                 {group.lines.map((line, index) => (
                   <motion.div
                     key={line.id} id={`demo-line-${line.id}`} className="t-line" data-active={view.active === line.id}
-                    initial={still || index === 0 ? false : { opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.28, ease: [0.22, 1, 0.36, 1] }}
+                    initial={showStill || index === 0 ? false : { opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.28, ease: [0.22, 1, 0.36, 1] }}
                   >
                     <span className="t-time">{line.t}</span>
                     <span>
-                      {still ? line.text : <StreamedText text={line.text} />}
+                      {showStill ? line.text : <StreamedText text={line.text} />}
                       {driving && player.running && latestLineId === line.id && <span className="caret" aria-hidden />}
                     </span>
                   </motion.div>
                 ))}
               </motion.div>
             ))}
-            {still && (
+            {showStill && (
               <div className="t-group">
                 <div className="t-group-head">
                   <span className="t-name">Priya Shah</span><span className="cap">Client · Finance</span>
@@ -379,11 +415,15 @@ export function DemoWorkspace({ still = false }: { still?: boolean }) {
           <div className="ws-col-head"><h2 className="ws-col-title" id="demo-build">Build</h2></div>
           <div className="ws-col-body" style={{ display: "flex", flexDirection: "column", gap: 24 }}>
             <Readiness
-              title={canSend ? "Ready to build" : "Build readiness"} approved={approvedN} total={live.length} segments={segments}
+              title={buildPhase === "passed" ? "Build passed" : canSend ? "Ready to build" : "Build readiness"} approved={approvedN} total={live.length} segments={segments}
               summary={readinessSummary}
             >
               <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 4 }}>
-                <button type="button" className="btn btn-primary btn-sm" disabled={!canSend} style={{ alignSelf: "flex-start" }} aria-describedby="demo-send-hint">Send to build</button>
+                <button type="button" className="btn btn-primary btn-sm" disabled={!canSend || building || buildPhase === "passed"} onClick={sendToBuild}
+                  style={{ alignSelf: "flex-start", transition: "transform .15s, box-shadow .15s", ...(buildPhase === "ready" ? { transform: "scale(0.95)", boxShadow: "0 0 0 4px var(--accent-subtle)" } : {}) }}
+                  aria-describedby={!canSend ? "demo-send-hint" : undefined}>
+                  {building ? <><IconSpinner size={14} />Building…</> : buildPhase === "passed" ? <><IconCheck />Build passed</> : "Send to build"}
+                </button>
                 {!canSend && (
                   <span className="btn-hint" id="demo-send-hint">
                     {left !== 0 ? `Approve or drop the remaining ${left} requirement${left === 1 ? "" : "s"} to send this to build.` : "Send to build opens once the call has covered everything."}
@@ -391,6 +431,7 @@ export function DemoWorkspace({ still = false }: { still?: boolean }) {
                 )}
               </div>
             </Readiness>
+            <BuildRun phase={buildPhase} cases={view.build.cases} requirements={approvedN} />
             <div className="ws-divider" />
             <div className="ws-section" style={{ gap: 16 }}>
               <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>

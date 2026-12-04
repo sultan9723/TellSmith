@@ -6,7 +6,7 @@ import { DemoWorkspace } from "./demo-workspace";
 const WIDTH = 1280;
 const HEIGHT = 780;
 
-/** A live, non-interactive render of the demo workspace, scaled to fit its frame. */
+/** The demo workspace, scaled to fit its frame. It replays the sample call while on screen; clicks are disabled. */
 export function WorkspaceShot() {
   const frame = useRef<HTMLDivElement>(null);
   const [scale, setScale] = useState(0.9);
@@ -23,7 +23,7 @@ export function WorkspaceShot() {
     <div ref={frame} className="shot-frame" style={{ aspectRatio: `${WIDTH} / ${HEIGHT}` }}
       role="img" aria-label="The TellSmith live workspace during a call: transcript on the left, quoted requirement cards in the middle, automation preview on the right.">
       <div className="shot-inner" inert aria-hidden style={{ width: WIDTH, height: HEIGHT, transform: `scale(${scale})` }}>
-        <DemoWorkspace still />
+        <DemoWorkspace ambient />
       </div>
     </div>
   );

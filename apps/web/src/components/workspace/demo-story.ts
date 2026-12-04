@@ -158,3 +158,19 @@ export function buildStates(events: StoryEvent[]): StoryState[] {
 export function totalDuration(events: StoryEvent[]): number {
   return events.reduce((sum, e) => sum + e.delay, 0);
 }
+
+export type Build = StoryState["build"];
+
+/** How long each build phase lasts when the visitor starts a build themselves. */
+export function buildStepDelay(build: Build): number {
+  return build.phase === "compiling" ? 1100 : 800;
+}
+
+/** The next build state after a compile or test step finishes. */
+export function nextBuild(build: Build): Build {
+  if (build.phase === "compiling") return { phase: "testing", cases: 1 };
+  if (build.phase === "testing") {
+    return build.cases >= SAMPLE_CASES.length ? { phase: "passed", cases: SAMPLE_CASES.length } : { phase: "testing", cases: build.cases + 1 };
+  }
+  return build;
+}

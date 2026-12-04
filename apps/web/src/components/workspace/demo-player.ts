@@ -10,7 +10,7 @@ import { buildStates, type StoryEvent, type StoryState } from "./demo-story";
  * With `reducedMotion` the end state is shown straight away and nothing plays
  * until the visitor presses Replay.
  */
-export function useStoryPlayer(events: StoryEvent[], { enabled, reducedMotion }: { enabled: boolean; reducedMotion: boolean }) {
+export function useStoryPlayer(events: StoryEvent[], { enabled, reducedMotion, loop = false }: { enabled: boolean; reducedMotion: boolean; loop?: boolean }) {
   const states = useMemo(() => buildStates(events), [events]);
   const last = events.length;
   const [step, setStep] = useState(0);
@@ -27,6 +27,13 @@ export function useStoryPlayer(events: StoryEvent[], { enabled, reducedMotion }:
     const timer = window.setTimeout(() => setStep(value => Math.min(value + 1, last)), events[step].delay);
     return () => window.clearTimeout(timer);
   }, [running, step, last, events]);
+
+  // Ambient mode: hold the finished call for a moment, then start over.
+  useEffect(() => {
+    if (!loop || !enabled || frozen || !done) return;
+    const timer = window.setTimeout(() => setStep(0), 5000);
+    return () => window.clearTimeout(timer);
+  }, [loop, enabled, frozen, done]);
 
   const pause = useCallback(() => setPlaying(false), []);
   const play = useCallback(() => {
