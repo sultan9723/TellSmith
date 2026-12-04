@@ -148,6 +148,7 @@ export function DemoWorkspace({ still = false, ambient = false }: { still?: bool
 
   const transcriptRef = useRef<HTMLDivElement>(null);
   const reqsRef = useRef<HTMLDivElement>(null);
+  const buildRef = useRef<HTMLDivElement>(null);
   const prevLines = useRef(0);
   const prevCards = useRef(0);
 
@@ -266,6 +267,19 @@ export function DemoWorkspace({ still = false, ambient = false }: { still?: bool
     if (el && cards.length > prevCards.current) el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
     prevCards.current = cards.length;
   }, [showStill, manual, cards.length]);
+  // When the build passes, bring the finished workflow into view.
+  useEffect(() => {
+    if (showStill || buildPhase !== "passed") return;
+    const timer = window.setTimeout(() => {
+      const container = buildRef.current;
+      const el = document.getElementById("demo-workflow");
+      if (!container || !el) return;
+      const c = container.getBoundingClientRect();
+      const k = container.clientHeight ? c.height / container.clientHeight : 1;
+      container.scrollTo({ top: container.scrollTop + (el.getBoundingClientRect().top - c.top) / k - 12, behavior: "smooth" });
+    }, 900);
+    return () => window.clearTimeout(timer);
+  }, [showStill, buildPhase]);
   useEffect(() => {
     if (!showStill) reqsRef.current?.scrollTo({ top: 0 });
   }, [showStill, tab]);
@@ -413,7 +427,7 @@ export function DemoWorkspace({ still = false, ambient = false }: { still?: bool
 
         <section className="ws-col" aria-labelledby="demo-build">
           <div className="ws-col-head"><h2 className="ws-col-title" id="demo-build">Build</h2></div>
-          <div className="ws-col-body" style={{ display: "flex", flexDirection: "column", gap: 24 }}>
+          <div className="ws-col-body" ref={buildRef} style={{ display: "flex", flexDirection: "column", gap: 24 }}>
             <Readiness
               title={buildPhase === "passed" ? "Build passed" : canSend ? "Ready to build" : "Build readiness"} approved={approvedN} total={live.length} segments={segments}
               summary={readinessSummary}
