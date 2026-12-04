@@ -19,6 +19,9 @@ export default function Home() {
           <h1 className="t-display" style={{ maxWidth: 920, fontSize: 52, lineHeight: "60px", letterSpacing: "-0.025em" }}>
             TellSmith turns a live client call into requirements, each quoted in the client’s own words and approved before you hang up.
           </h1>
+          <p className="muted" style={{ maxWidth: 640, margin: 0, fontSize: 18, lineHeight: "28px" }}>
+            Afterwards, the approved requirements are built into an n8n workflow and run against test cases.
+          </p>
           <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "center", gap: 12 }}>
             <Link className="btn btn-primary btn-lg" href="/demo"><IconPlay size={16} />See a demo call</Link>
             <Link className="btn btn-secondary btn-lg" href="/register">Create an account</Link>
