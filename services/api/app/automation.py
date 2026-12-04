@@ -17,22 +17,30 @@ _ROUTE_ACTION_RE = re.compile(r"^\s*route\s+to\s+(.+?)\s*$", re.IGNORECASE)
 # A rejection guard listing the supported regions. More than one region is the
 # normal case -- a two-region routing policy cannot name its exclusions otherwise.
 _REJECT_REGION_RE = re.compile(
-    r"""region \s+ not \s+ in \s* \[ \s*
-        ["'][^"']+["'] (?: \s*,\s* ["'][^"']+["'] )*
-        \s* ,? \s* \]""",
-    re.IGNORECASE | re.VERBOSE)
+    r'''region\s+not\s+in\s*[\[(]\s*["'][^"']+["'](?:\s*,\s*["'][^"']+["'])*\s*,?\s*[\])]\s*$''',
+    re.IGNORECASE)
 # The same guard stated as a fallback clause rather than an exclusion list, which
 # is how a client actually says it: "any other region is rejected".
 _REJECT_FALLBACK_RE = re.compile(
-    r"""(?: any | all | every ) \s+ other \s+ regions? (?: \s+ (?:is|are) \s+ rejected )?
-      | otherwise
-      | (?: reject \s+ )? (?: any \s+ )? unsupported \s+ regions?""",
-    re.IGNORECASE | re.VERBOSE)
+    r'''(?:any|all|every)\s+other\s+regions?(?:\s+(?:is|are)\s+rejected)?|otherwise|(?:reject\s+)?(?:any\s+)?unsupported\s+regions?''',
+    re.IGNORECASE)
 _ROUTING_RULE_GAP = "Routing rules must use region equality and an explicit route destination."
+_REGION_EVIDENCE_ALIASES = {
+    "na": ("na", "north america", "north-america"),
+    "eu": ("eu", "europe", "european"),
+    "emea": ("emea", "europe", "european"),
+}
+SYNTHETIC_MOCK_CRM_ENDPOINT = "http://mock-crm:8080/v1/updates"
 
 
 def synthetic_validation_cases(spec: dict[str, Any]) -> list[tuple[str, dict[str, Any], bool]]:
-    """Return fixed synthetic cases derived from the locked required fields."""
+    """Return synthetic cases derived from the locked required fields and routes.
+
+    The CRM/error cases must reach the CRM branch before their response controls
+    are applied.  Derive the accepted value from the compiled equality rules so
+    a spec with more than one route cannot accidentally turn the unsupported
+    case into a valid lead, and keep the missing-email case otherwise complete.
+    """
     required = [str(field) for field in (spec.get("required_fields") or [])
                 if isinstance(field, str) and field]
     defaults = {"name": "Ada", "email": "ada@example.com", "region": "NA", "priority": "high"}
@@ -40,15 +48,35 @@ def synthetic_validation_cases(spec: dict[str, Any]) -> list[tuple[str, dict[str
     def base() -> dict[str, Any]:
         return {field: defaults.get(field, f"synthetic-{field}") for field in required}
 
+    equality_regions = [
+        parsed[0]
+        for rule in (spec.get("routing_rules") or [])
+        if (parsed := parse_routing_rule(rule)) is not None
+    ]
+    accepted_region = next((region for region in equality_regions if region.casefold() == "na"), None)
+    accepted_region = accepted_region or (equality_regions[0] if equality_regions else "NA")
+
     valid = base()
+    if "region" in required:
+        valid["region"] = accepted_region
     missing_email = base()
+    if "region" in required:
+        missing_email["region"] = accepted_region
     missing_email.pop("email", None)
     unsupported = base()
     if "region" in required:
-        unsupported["region"] = "EU"
+        candidates = ("APAC", "LATAM", "OTHER", "UNSUPPORTED")
+        unsupported["region"] = next(
+            candidate for candidate in candidates
+            if candidate.casefold() not in {value.casefold() for value in equality_regions}
+        )
     crm_503 = base()
+    if "region" in required:
+        crm_503["region"] = accepted_region
     crm_503["simulate_crm_failure"] = True
     unexpected_201 = base()
+    if "region" in required:
+        unexpected_201["region"] = accepted_region
     unexpected_201["simulate_crm_status"] = 201
     return [("valid_na", valid, True), ("missing_email", missing_email, False),
             ("unsupported_region", unsupported, False), ("crm_503", crm_503, False),
@@ -102,6 +130,112 @@ def _provenance(item: dict[str, Any]) -> tuple[str | None, list[str]]:
     return scope_id, line_ids
 
 
+def _compiled_routing_rules(config: dict[str, Any]) -> list[dict[str, Any]]:
+    """Normalize approved routing fields into the supported equality contract.
+
+    Older scope items may carry the typed ``conditions`` representation rather
+    than the provider-facing ``routing_rules`` list. Only an explicit region,
+    equality operator, value, and destination are converted; no route is
+    inferred from prose or an incomplete condition.
+    """
+    raw_rules = config.get("routing_rules")
+    if raw_rules is None:
+        raw_rules = config.get("conditions") or []
+    normalized: list[dict[str, Any]] = []
+    for rule in raw_rules:
+        if not isinstance(rule, dict):
+            normalized.append(rule)
+            continue
+        if isinstance(rule.get("condition"), str) and isinstance(rule.get("destination"), str) and not rule.get("action"):
+            normalized.append({**rule, "action": f"route to {rule['destination']}"})
+            continue
+        field = rule.get("field") or rule.get("left")
+        operator = str(rule.get("operator") or rule.get("operation") or "").casefold()
+        value = rule.get("value") or rule.get("right")
+        destination = rule.get("destination") or rule.get("queue")
+        if (isinstance(field, str) and field.casefold() == "region" and operator in {"equals", "equal", "=="}
+                and isinstance(value, str) and value.strip() and isinstance(destination, str) and destination.strip()):
+            normalized.append({**rule, "condition": f'region == "{value.strip()}"', "action": f"route to {destination.strip()}"})
+            continue
+        normalized.append(rule)
+    return normalized
+
+
+def _states(text: str, value: str) -> bool:
+    """Whether the text names this exact value as a whole word."""
+    return bool(value) and re.search(rf"(?<![\w-]){re.escape(value)}(?![\w-])", text, re.IGNORECASE) is not None
+
+
+#: Words that mark a requirement as being about field presence rather than
+#: merely mentioning field names in passing.
+_VALIDATION_WORDS = re.compile('\\b(missing|required|mandatory|must\\s+(?:contain|include|have)|present|reject\\w*)\\b', re.IGNORECASE)
+
+
+def _stamped(element: dict[str, Any], scope_id: str | None, line_ids: list[str]) -> dict[str, Any]:
+    """Attach provenance using lists this element alone owns.
+
+    Spreading one shared stamp gave every element from an item the *same* two
+    list objects, so appending to one appended to all of them.
+    """
+    return {**element, "source_scope_item_ids": [scope_id] if scope_id else [], "evidence_line_ids": list(line_ids)}
+
+
+def _attribute_prose_requirements(typed: dict[str, list[dict[str, Any]]], unmapped: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Credit approved requirements that restate a step the spec already has.
+
+    Extraction emits one structured automation_spec plus separate prose
+    requirements covering the same ground -- "Required lead fields" and
+    "Region-based queue routing" describe exactly the validation and routing the
+    spec already carries. Reported as unmapped they read as "not automatable",
+    which is wrong and alarming: they are built, just not the item the structure
+    came from.
+
+    This only ever adds provenance. No step is created from prose, so the
+    generated workflow is unchanged; a requirement is credited solely when it
+    names values that are already in the compiled spec, matched literally.
+    """
+    still_unmapped: list[dict[str, Any]] = []
+    for entry in unmapped:
+        text = entry.pop("_text", "")
+        scope_ids = entry.get("source_scope_item_ids") or []
+        if not text or not scope_ids:
+            still_unmapped.append(entry)
+            continue
+        credited: list[dict[str, Any]] = []
+
+        # The validation step: every required field named, and named as a rule
+        # about presence rather than in passing.
+        required = [field for field in typed["fields"] if field.get("required") and field.get("name")]
+        names = [str(field["name"]) for field in required]
+        if names and _VALIDATION_WORDS.search(text) and all(_states(text, name) for name in names):
+            credited.extend(required)
+
+        # The routing step: a rule is credited only when the requirement names
+        # both its region and the queue that region goes to.
+        routed = [condition for condition in typed["conditions"]
+                  if (parsed := parse_routing_rule(condition)) and _states(text, parsed[0]) and _states(text, parsed[1])]
+        credited.extend(routed)
+        # The reject-unsupported-region branch belongs to a requirement only if
+        # that requirement is demonstrably about routing. "Rejected at intake for
+        # a missing field" is a different rejection, and crediting it here would
+        # claim a trace the transcript does not support.
+        if routed:
+            credited.extend(condition for condition in typed["conditions"]
+                            if parse_routing_rule(condition) is None and is_supported_rejection_rule(condition))
+
+        if not credited:
+            still_unmapped.append(entry)
+            continue
+        for element in credited:
+            for scope_id in scope_ids:
+                if scope_id not in element["source_scope_item_ids"]:
+                    element["source_scope_item_ids"].append(scope_id)
+            for line_id in entry.get("evidence_line_ids") or []:
+                if line_id not in element["evidence_line_ids"]:
+                    element["evidence_line_ids"].append(line_id)
+    return still_unmapped
+
+
 def compile_approved_scope(items: list[dict[str, Any]]) -> tuple[dict[str, Any] | None, list[str]]:
     """Compile approved scope items into one typed, traceable automation spec.
 
@@ -121,7 +255,6 @@ def compile_approved_scope(items: list[dict[str, Any]]) -> tuple[dict[str, Any] 
 
     for item in items:
         scope_id, line_ids = _provenance(item)
-        stamp = {"source_scope_item_ids": [scope_id] if scope_id else [], "evidence_line_ids": line_ids}
         # Evidence from every approved item, not just the first: the coverage check
         # below has to see the whole approved set to judge it. Both the resolved
         # transcript spans and the citations carried in the configuration count --
@@ -136,37 +269,38 @@ def compile_approved_scope(items: list[dict[str, Any]]) -> tuple[dict[str, Any] 
         if not isinstance(config, dict) or not config:
             # A plain requirement with no structured configuration. Expected for
             # most extracted items; it is reported, not treated as an error.
-            unmapped.append({**stamp, "title": item.get("title"), "reason": "no automation configuration to compile"})
+            unmapped.append(_stamped({"title": item.get("title"), "reason": "no automation configuration to compile",
+                                      "_text": f"{item.get('title') or ''} {item.get('body') or ''}"}, scope_id, line_ids))
             continue
         pattern = config.get("automation_pattern")
         if pattern and pattern != "lead_validation_routing":
-            unmapped.append({**stamp, "title": item.get("title"), "reason": f"unsupported automation pattern '{pattern}'"})
+            unmapped.append(_stamped({"title": item.get("title"), "reason": f"unsupported automation pattern '{pattern}'"}, scope_id, line_ids))
             continue
 
         mapped = False
         if isinstance(config.get("trigger"), dict) and config["trigger"]:
-            typed["trigger"].append({**config["trigger"], **stamp})
+            typed["trigger"].append(_stamped(config["trigger"], scope_id, line_ids))
             mapped = True
         required_fields = [value for value in (config.get("required_fields") or []) if isinstance(value, str)]
         mapping_sources = {mapping.get("source") for mapping in (config.get("field_mappings") or []) if isinstance(mapping, dict)}
         for name in required_fields:
             if name not in mapping_sources:
-                typed["fields"].append({"name": name, "required": True, **stamp})
+                typed["fields"].append(_stamped({"name": name, "required": True}, scope_id, line_ids))
                 mapped = True
         for mapping in config.get("field_mappings") or []:
             if isinstance(mapping, dict):
-                typed["fields"].append({**mapping, "name": mapping.get("source"), "required": mapping.get("source") in required_fields, **stamp})
+                typed["fields"].append(_stamped({**mapping, "name": mapping.get("source"), "required": mapping.get("source") in required_fields}, scope_id, line_ids))
                 mapped = True
-        for rule in config.get("routing_rules") or []:
+        for rule in _compiled_routing_rules(config):
             if isinstance(rule, dict):
-                typed["conditions"].append({**rule, **stamp})
+                typed["conditions"].append(_stamped(rule, scope_id, line_ids))
                 mapped = True
         for action in config.get("actions") or []:
             if isinstance(action, dict):
-                typed["actions"].append({**action, **stamp})
+                typed["actions"].append(_stamped(action, scope_id, line_ids))
                 mapped = True
         if not mapped:
-            unmapped.append({**stamp, "title": item.get("title"), "reason": "no trigger, field, condition or action in its configuration"})
+            unmapped.append(_stamped({"title": item.get("title"), "reason": "no trigger, field, condition or action in its configuration"}, scope_id, line_ids))
             continue
 
         for key in _PASSTHROUGH_CONFIG_KEYS:
@@ -177,7 +311,7 @@ def compile_approved_scope(items: list[dict[str, Any]]) -> tuple[dict[str, Any] 
             merged[key] = config[key]
         for key in config:
             if key not in _PASSTHROUGH_CONFIG_KEYS and key not in _COMPILED_CONFIG_KEYS:
-                unmapped.append({**stamp, "title": item.get("title"), "reason": f"configuration key '{key}' is not compiled into the spec"})
+                unmapped.append(_stamped({"title": item.get("title"), "reason": f"configuration key '{key}' is not compiled into the spec"}, scope_id, line_ids))
 
     if not any(typed.values()):
         detail = "; ".join(f"{entry.get('title') or entry['source_scope_item_ids']}: {entry['reason']}" for entry in unmapped)
@@ -185,7 +319,7 @@ def compile_approved_scope(items: list[dict[str, Any]]) -> tuple[dict[str, Any] 
 
     merged.setdefault("name", "TellSmith approved automation")
     merged["evidence"] = evidence
-    merged["unmapped"] = unmapped
+    merged["unmapped"] = _attribute_prose_requirements(typed, unmapped)
     merged["trigger"] = typed["trigger"]
     merged["conditions"] = typed["conditions"]
     merged["actions"] = typed["actions"]
@@ -264,10 +398,40 @@ def resolve_action_endpoint(spec: dict[str, Any], action: Any) -> tuple[dict[str
     if system is None:
         return None
     url = system.get("url")
+    if (not isinstance(url, str) or not url.strip()) and str(system.get("name", "")).casefold() in {"crm", "mock-crm"}:
+        url = SYNTHETIC_MOCK_CRM_ENDPOINT
     method = action.get("method")
+    # Extraction writes the method as a phrase -- "POST lead with receipt capture"
+    # -- because it is describing the step, not filling in an HTTP verb. Accept it
+    # only when POST is the leading token, so a phrase like "do not POST" cannot
+    # match. Nothing about the destination is taken from the model: the URL still
+    # comes from the resolved system or the server's synthetic endpoint.
+    if isinstance(method, str) and method.strip().split(" ")[0].upper() == "POST":
+        method = "POST"
+    if isinstance(method, str) and method.casefold() in {"createlead", "create_lead"} and str(action.get("type", "")).casefold() in {"post", "http_post"}:
+        method = "POST"
     if not isinstance(url, str) or not url.strip() or not isinstance(method, str) or method.upper() != "POST":
         return None
     return system, {**action, "method": method.upper(), "url": url.strip()}
+
+
+def unresolved_action_reason(spec: dict[str, Any], action: Any) -> str:
+    """Say which check one action failed, in the engineer's words."""
+    if not isinstance(action, dict):
+        return "one action is not an object"
+    label = str(action.get("type") or "action")
+    reference = action.get("system")
+    system = resolve_system(spec, reference)
+    if system is None:
+        known = [str(entry.get("name")) for entry in (spec.get("systems") or [])
+                 if isinstance(entry, dict) and entry.get("name")]
+        return (f"{label!r} names the system {str(reference)!r}, which is not one of "
+                f"{known or ['no systems at all']}")
+    name = str(system.get("name") or "")
+    url = system.get("url")
+    if not (isinstance(url, str) and url.strip()) and name.casefold() not in {"crm", "mock-crm"}:
+        return f"{label!r} targets {name!r}, which has no URL"
+    return f"{label!r} on {name!r} has the method {str(action.get('method'))!r} rather than POST"
 
 
 def validate_spec(spec: dict[str, Any]) -> list[str]:
@@ -281,7 +445,10 @@ def validate_spec(spec: dict[str, Any]) -> list[str]:
             missing.append(_ROUTING_RULE_GAP)
     actions = spec.get("actions") or []
     if actions and not any(resolve_action_endpoint(spec, action) for action in actions):
-        missing.append("An HTTP POST action must resolve to a configured system endpoint.")
+        # Naming the near-miss matters: every action here is one field away from
+        # resolving, and the bare sentence told the engineer none of that.
+        reasons = "; ".join(unresolved_action_reason(spec, action) for action in actions)
+        missing.append("An HTTP POST action must resolve to a configured system endpoint. " + reasons + ".")
     # Provider-supplied missing_details are advisory, but older responses may
     # retain the routing warning even after the server parser accepts the
     # supported single- or double-quoted equality grammar. Do not let that
@@ -303,7 +470,10 @@ def evidence_coverage_gaps(spec: dict[str, Any]) -> list[str]:
     string_rules = [rule for rule in spec.get("routing_rules", []) or [] if isinstance(rule, dict) and "condition" in rule]
     for rule in string_rules:
         parsed = parse_routing_rule(rule)
-        if parsed and (parsed[0].casefold() not in evidence_text or parsed[1].casefold() not in evidence_text):
+        def supported_term(value: str) -> bool:
+            terms = _REGION_EVIDENCE_ALIASES.get(value.casefold(), (value.casefold(),))
+            return any(term in evidence_text for term in terms)
+        if parsed and (not supported_term(parsed[0]) or not supported_term(parsed[1])):
             gaps.append(f"Evidence must support the {parsed[0]} routing rule.")
     if string_rules and not re.search(r"unsupported|unroutable|reject|no approved route|other region|without contacting|do not contact", evidence_text):
         gaps.append("Evidence must cover rejection of unsupported regions before CRM contact.")
@@ -315,7 +485,8 @@ def n8n_workflow(spec: dict[str, Any], artifact_id: str | None, metadata: dict[s
     if missing:
         raise HTTPException(409, "Resolve automation details before export: " + " ".join(missing))
     name = str(spec.get("name") or "TellSmith automation")
-    action_endpoint = next((resolve_action_endpoint(spec, action) for action in spec.get("actions", []) or []), None)
+    action_endpoint = next((resolved for action in spec.get("actions", []) or []
+                            if (resolved := resolve_action_endpoint(spec, action)) is not None), None)
     if action_endpoint is None:
         raise HTTPException(409, "The approved automation must specify an HTTP POST action with a configured system endpoint")
     _, action = action_endpoint
@@ -355,7 +526,8 @@ def n8n_workflow(spec: dict[str, Any], artifact_id: str | None, metadata: dict[s
 
 
 def execute_mock(spec: dict[str, Any], lead: dict[str, Any]) -> dict[str, Any]:
-    action_endpoint = next((resolve_action_endpoint(spec, action) for action in spec.get("actions", []) or []), None)
+    action_endpoint = next((resolved for action in spec.get("actions", []) or []
+                            if (resolved := resolve_action_endpoint(spec, action)) is not None), None)
     if action_endpoint is None:
         return {"status": "failed", "failure_code": "invalid_action_endpoint", "evidence": {"synthetic": True, "mock_crm": True, "input": lead}}
     missing = [field for field in spec.get("required_fields", []) if lead.get(field) in (None, "")]

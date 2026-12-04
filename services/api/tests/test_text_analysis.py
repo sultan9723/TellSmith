@@ -1,3 +1,5 @@
+import json
+
 import pytest
 from fastapi import HTTPException
 
@@ -6,9 +8,14 @@ from app.text_analysis import TextAnalysisInput, _source_segments, analyze_text
 
 
 def settings(**overrides):
-    values = {"groq_api_key": "test-key", "groq_model": "openai/gpt-oss-120b"}
+    values = {"text_analysis_provider": "gemini", "gemini_api_key": "test-key", "gemini_model": "gemini-flash-latest"}
     values.update(overrides)
     return Settings(**values)
+
+
+def test_text_analysis_defaults_to_openrouter():
+    assert Settings.model_fields["text_analysis_provider"].default == "openrouter"
+    assert Settings.model_fields["openrouter_model"].default == "openai/gpt-oss-120b:free"
 
 
 @pytest.mark.anyio
@@ -227,7 +234,7 @@ async def test_evidence_must_be_exact_source_text(monkeypatch):
 @pytest.mark.anyio
 async def test_missing_key_fails_closed():
     with pytest.raises(HTTPException) as error:
-        await analyze_text(settings(groq_api_key=None), TextAnalysisInput(source_text="A requirement."))
+        await analyze_text(settings(gemini_api_key=None), TextAnalysisInput(source_text="A requirement."))
     assert error.value.status_code == 503
 
 
@@ -245,6 +252,7 @@ class FakeResponse:
         self.status_code = status_code
         self._body = body or {}
         self.headers = headers or {}
+        self.text = json.dumps(self._body)
 
     def json(self):
         return self._body
@@ -279,6 +287,17 @@ async def test_rate_limit_retries_once_then_surfaces_retry_after(monkeypatch):
 
 
 @pytest.mark.anyio
+async def test_provider_503_logs_status_and_bounded_response_body(monkeypatch, caplog):
+    FakeClient.responses = [FakeResponse(503, {"error": "service unavailable"}), FakeResponse(503, {"error": "service unavailable"})]
+    monkeypatch.setattr("app.text_analysis.httpx.AsyncClient", FakeClient)
+    with pytest.raises(HTTPException) as error:
+        await analyze_text(settings(), TextAnalysisInput(source_text="A requirement."))
+    assert error.value.status_code == 503
+    assert "analysis_provider_non_200 status=503" in caplog.text
+    assert '"error": "service unavailable"' in caplog.text
+
+
+@pytest.mark.anyio
 async def test_timeout_retries_once_then_returns_gateway_timeout(monkeypatch):
     class TimeoutClient(FakeClient):
         async def post(self, *args, **kwargs):
@@ -290,21 +309,110 @@ async def test_timeout_retries_once_then_returns_gateway_timeout(monkeypatch):
 
 
 @pytest.mark.anyio
-async def test_groq_request_uses_reasoning_budget_for_demo_automation(monkeypatch):
+async def test_gemini_request_uses_structured_json_for_demo_automation(monkeypatch):
     class CaptureClient(FakeClient):
         request_json = None
 
         async def post(self, *args, **kwargs):
             CaptureClient.request_json = kwargs["json"]
-            return FakeResponse(200, {"choices": [{"message": {"content": '{"requirements": [], "decisions": []}'}}]})
+            return FakeResponse(200, {"candidates": [{"content": {"parts": [{"text": '{"requirements": [], "decisions": []}'}]}}]})
 
     monkeypatch.setattr("app.text_analysis.httpx.AsyncClient", CaptureClient)
     await analyze_text(settings(), TextAnalysisInput(source_text="A requirement."))
-    assert CaptureClient.request_json["reasoning_effort"] == "low"
-    assert CaptureClient.request_json["max_completion_tokens"] == 6000
+    assert CaptureClient.request_json["generationConfig"]["maxOutputTokens"] == 6000
+    assert CaptureClient.request_json["generationConfig"]["responseMimeType"] == "application/json"
+    assert "responseJsonSchema" in CaptureClient.request_json["generationConfig"]
+    assert CaptureClient.request_json["contents"][0]["role"] == "user"
+    assert '"systems": [{"name": "string"' in CaptureClient.request_json["systemInstruction"]["parts"][0]["text"]
+
+
+@pytest.mark.anyio
+async def test_gemini_request_uses_server_key_header_and_gemini_endpoint(monkeypatch):
+    class CaptureClient(FakeClient):
+        request_path = None
+        request_headers = None
+
+        async def post(self, path, *args, **kwargs):
+            CaptureClient.request_path = path
+            CaptureClient.request_headers = kwargs["headers"]
+            return FakeResponse(200, {"candidates": [{"content": {"parts": [{"text": '{"requirements": [], "decisions": []}'}]}}]})
+
+    monkeypatch.setattr("app.text_analysis.httpx.AsyncClient", CaptureClient)
+    await analyze_text(settings(gemini_api_key="server-only-test-key"), TextAnalysisInput(source_text="A requirement."))
+    assert CaptureClient.request_path == "/models/gemini-flash-latest:generateContent"
+    assert CaptureClient.request_headers["x-goog-api-key"] == "server-only-test-key"
+    assert "Authorization" not in CaptureClient.request_headers
+
+
+@pytest.mark.anyio
+async def test_gemini_client_uses_v1beta_base_url(monkeypatch):
+    class CaptureClient(FakeClient):
+        base_url = None
+
+        def __init__(self, *args, **kwargs):
+            CaptureClient.base_url = kwargs["base_url"]
+            super().__init__(*args, **kwargs)
+
+        async def post(self, *args, **kwargs):
+            return FakeResponse(200, {"candidates": [{"content": {"parts": [{"text": '{"requirements": [], "decisions": []}'}]}}]})
+
+    monkeypatch.setattr("app.text_analysis.httpx.AsyncClient", CaptureClient)
+    await analyze_text(settings(), TextAnalysisInput(source_text="A requirement."))
+    assert CaptureClient.base_url == "https://generativelanguage.googleapis.com/v1beta"
+
+
+@pytest.mark.anyio
+async def test_openrouter_request_uses_openai_compatible_contract(monkeypatch):
+    class CaptureClient(FakeClient):
+        base_url = None
+        request_path = None
+        request_headers = None
+        request_json = None
+
+        def __init__(self, *args, **kwargs):
+            CaptureClient.base_url = kwargs["base_url"]
+            super().__init__(*args, **kwargs)
+
+        async def post(self, path, *args, **kwargs):
+            CaptureClient.request_path = path
+            CaptureClient.request_headers = kwargs["headers"]
+            CaptureClient.request_json = kwargs["json"]
+            return FakeResponse(200, {"choices": [{"message": {"content": '{"requirements": [], "decisions": []}'}}]})
+
+    monkeypatch.setattr("app.text_analysis.httpx.AsyncClient", CaptureClient)
+    await analyze_text(settings(text_analysis_provider="openrouter", openrouter_api_key="openrouter-test-key", openrouter_model="openai/gpt-oss-120b:free"), TextAnalysisInput(source_text="A requirement."))
+    assert CaptureClient.base_url == "https://openrouter.ai/api/v1"
+    assert CaptureClient.request_path == "/chat/completions"
+    assert CaptureClient.request_headers["Authorization"] == "Bearer openrouter-test-key"
+    assert CaptureClient.request_json["model"] == "openai/gpt-oss-120b:free"
     assert CaptureClient.request_json["response_format"]["type"] == "json_schema"
-    assert CaptureClient.request_json["response_format"]["json_schema"]["strict"] is True
-    assert '"systems": [{"name": "string"' in CaptureClient.request_json["messages"][0]["content"]
+    assert CaptureClient.request_json["response_format"]["json_schema"]["schema"]
+    assert CaptureClient.request_json["messages"][0]["role"] == "system"
+
+
+@pytest.mark.anyio
+async def test_openrouter_retries_once_after_schema_parse_failure(monkeypatch, caplog):
+    class RetryClient(FakeClient):
+        calls_total = 0
+        responses = [
+            FakeResponse(200, {"choices": [{"message": {"content": '{"requirements": {}}'}}]}),
+            FakeResponse(200, {"choices": [{"message": {"content": '{"requirements": [], "decisions": []}'}}]}),
+        ]
+
+        async def post(self, *args, **kwargs):
+            response = self.responses[min(RetryClient.calls_total, len(self.responses) - 1)]
+            RetryClient.calls_total += 1
+            return response
+
+    monkeypatch.setattr("app.text_analysis.httpx.AsyncClient", RetryClient)
+    result = await analyze_text(
+        settings(text_analysis_provider="openrouter", openrouter_api_key="openrouter-test-key", openrouter_model="openai/gpt-oss-120b:free"),
+        TextAnalysisInput(source_text="A requirement."),
+    )
+    assert result.requirements == []
+    assert RetryClient.calls_total == 2
+    assert "stage=schema_retry" in caplog.text
+    assert '{"requirements": {}}' not in caplog.text
 
 
 @pytest.mark.anyio

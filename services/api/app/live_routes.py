@@ -575,7 +575,7 @@ async def extract_scope(session_id: uuid.UUID, context: CsrfProtectedSession, db
         settings = get_settings()
         run = TextAnalysisRun(id=uuid.uuid4(), organization_id=session.organization_id, project_id=session.project_id,
             live_session_id=session.id, requested_by_user_id=context.user.id, idempotency_key=key, request_hash=digest,
-            request_payload=request_payload, provider="groq", model=settings.groq_model,
+            request_payload=request_payload, provider=settings.text_analysis_provider, model=settings.text_analysis_model,
             prompt_version=PROMPT_VERSION, schema_version=SCHEMA_VERSION, run_kind="scope", status="queued", max_attempts=MAX_ATTEMPTS,
             attempts=0, updated_at=datetime.now(timezone.utc))
         db.add(run)

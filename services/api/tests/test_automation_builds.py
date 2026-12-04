@@ -2,6 +2,7 @@ import uuid
 import asyncio
 
 import pytest
+from sqlalchemy import select
 
 from fastapi.testclient import TestClient
 
@@ -66,6 +67,50 @@ def test_bound_engineer_build_requires_locked_selection_and_deduplicates(monkeyp
         assert first.status_code == 202, first.text
         second = client.post(f"/api/v1/live-sessions/{session['id']}/automation-builds", headers=headers, json={"scope_item_ids": [item["id"]]})
         assert second.status_code == 202 and second.json()["id"] == first.json()["id"]
+
+
+def test_second_request_after_failed_build_creates_new_queued_build():
+    """A failed record is preserved while a new click gets a fresh queue row."""
+    from app.db import SessionLocal
+    from app.models import AutomationBuild
+
+    with TestClient(app) as client:
+        headers, session = account(client, "requeue-failed")
+        participant = client.post(
+            f"/api/v1/live-sessions/{session['id']}/join",
+            headers={**headers, "X-LiveKit-Device-ID": "requeue-device"},
+        ).json()["participant_id"]
+        client.post(f"/api/v1/live-sessions/{session['id']}/engineer-binding",
+                    headers=headers, json={"participant_id": participant}).raise_for_status()
+        lines = evidence_line(client, headers, session, "requeue-evidence-1")
+        item = client.post(
+            f"/api/v1/live-sessions/{session['id']}/scope-items",
+            headers=headers,
+            json={"title": "Lead routing", "body": "Route NA leads.",
+                  "evidence_line_ids": lines, "configuration": config()},
+        ).json()
+        client.post(f"/api/v1/scope-items/{item['id']}/lock", headers=headers).raise_for_status()
+        client.post(f"/api/v1/scope-items/{item['id']}/approve", headers=headers).raise_for_status()
+        first = client.post(f"/api/v1/live-sessions/{session['id']}/automation-builds",
+                            headers=headers, json={"scope_item_ids": [item["id"]]})
+        assert first.status_code == 202, first.text
+
+        with SessionLocal() as db:
+            failed = db.get(AutomationBuild, uuid.UUID(first.json()["id"]))
+            failed.status = "failed"
+            failed.error_code = "build_failed"
+            db.commit()
+
+        second = client.post(f"/api/v1/live-sessions/{session['id']}/automation-builds",
+                             headers=headers, json={"scope_item_ids": [item["id"]]})
+        assert second.status_code == 202, second.text
+        assert second.json()["id"] != first.json()["id"]
+        assert second.json()["status"] == "queued"
+
+        with SessionLocal() as db:
+            rows = db.scalars(select(AutomationBuild).where(AutomationBuild.live_session_id == uuid.UUID(session["id"]))).all()
+            assert len(rows) == 2
+            assert {row.status for row in rows} == {"failed", "queued"}
 
 
 @pytest.mark.parametrize("name,node,message", [

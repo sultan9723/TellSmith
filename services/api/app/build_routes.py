@@ -11,7 +11,7 @@ from fastapi import APIRouter, HTTPException, Response
 from sqlalchemy import func, select
 
 from app.auth import CsrfProtectedSession, CurrentSession, Db, require_membership
-from app.automation import compile_approved_scope, n8n_workflow, resolve_action_endpoint
+from app.automation import SYNTHETIC_MOCK_CRM_ENDPOINT, compile_approved_scope, n8n_workflow, resolve_action_endpoint
 from app.analysis_worker import build_case_passed, build_scope_is_current, materialize_app_preview
 from app.generated_preview import apply_supported_preview_change
 from app.live_routes import event, session_or_404
@@ -45,7 +45,7 @@ def _preview_mock_only(spec: dict) -> None:
         resolved = resolve_action_endpoint(spec, action)
         if resolved is not None:
             destinations.append(resolved[1]["url"])
-    if not destinations or any(url.rstrip("/").casefold() != "http://mock-crm:8080/v1/updates" for url in destinations):
+    if not destinations or any(url.rstrip("/").casefold() != SYNTHETIC_MOCK_CRM_ENDPOINT for url in destinations):
         raise HTTPException(409, "Preview is restricted to the configured synthetic mock CRM.")
 
 
@@ -304,10 +304,16 @@ def create_build(session_id: uuid.UUID, data: AutomationBuildInput, context: Csr
     if keyed:
         if keyed.scope_hash != scope_hash:
             raise HTTPException(409, "The build idempotency key is already bound to a different scope snapshot")
-        return keyed
+        # Idempotency deduplicates an active or completed submission. A failed
+        # build is immutable history, not a successful submission to replay:
+        # each subsequent click must enqueue a distinct attempt/build record.
+        if keyed.status not in {"failed", "cancelled", "outdated"}:
+            return keyed
+        request_key = f"{request_key}:{uuid.uuid4().hex}"
     active = db.scalar(select(AutomationBuild).where(AutomationBuild.live_session_id == session.id, AutomationBuild.status.in_(["queued", "importing", "testing"])).with_for_update())
-    existing = db.scalar(select(AutomationBuild).where(AutomationBuild.live_session_id == session.id, AutomationBuild.scope_hash == scope_hash))
-    if existing:
+    existing = db.scalars(select(AutomationBuild).where(AutomationBuild.live_session_id == session.id, AutomationBuild.scope_hash == scope_hash)
+                          .order_by(AutomationBuild.created_at.desc())).first()
+    if existing and existing.status not in {"failed", "cancelled", "outdated"}:
         return existing
     if active:
         raise HTTPException(409, "Another build is already active for this session")

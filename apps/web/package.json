@@ -11,7 +11,8 @@
     "test:unit": "node --test tests/*.test.mjs",
     "e2e": "playwright test",
     "e2e:list": "playwright test --list",
-    "e2e:mvp": "node e2e/run-mvp.mjs"
+    "e2e:mvp": "node e2e/run-mvp.mjs",
+    "e2e:regression": "node e2e/run-regression.mjs"
   },
   "dependencies": {
     "@livekit/components-react": "^2.9.18",

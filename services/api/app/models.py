@@ -172,10 +172,7 @@ class ScopeExtractionState(Base):
 
 class AutomationBuild(Base):
     __tablename__ = "automation_builds"
-    __table_args__ = (
-        UniqueConstraint("live_session_id", "scope_hash", name="uq_automation_build_session_scope"),
-        CheckConstraint("status IN ('queued', 'importing', 'testing', 'succeeded', 'failed', 'cancelled', 'outdated')", name="ck_automation_build_status"),
-    )
+    __table_args__ = (CheckConstraint("status IN ('queued', 'importing', 'testing', 'succeeded', 'failed', 'cancelled', 'outdated')", name="ck_automation_build_status"),)
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     organization_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("organizations.id", ondelete="RESTRICT"), nullable=False, index=True)
     project_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("projects.id", ondelete="RESTRICT"), nullable=False, index=True)

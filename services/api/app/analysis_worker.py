@@ -1,7 +1,8 @@
-"""Durable, single-concurrency worker for Groq text-analysis runs."""
+"""Durable, single-concurrency worker for Gemini text-analysis runs."""
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import random
 import socket
@@ -22,6 +23,8 @@ LEASE_SECONDS = 90
 POLL_SECONDS = 1.0
 DEADLINE_SECONDS = 120
 BUILD_LEASE_SECONDS = 180
+
+logger = logging.getLogger("tellsmith.worker")
 
 
 def build_scope_is_current(db: Session, build: AutomationBuild) -> bool:
@@ -75,9 +78,27 @@ def _scope_key(session: LiveSession, lines: list[TranscriptLine]) -> str:
     return "scope-extract-" + hashlib.sha256((session.id.hex + "|" + "|".join(line.line_id for line in lines)).encode()).hexdigest()[:48]
 
 
+#: Live sessions the idle sweep still watches. A call that has ended is finished
+#: speaking, so re-reading its transcript forever only burns provider quota.
+SWEEPABLE_SESSION_STATUSES = ("created", "active")
+
+
 def enqueue_scope_work(db: Session, session_id: uuid.UUID | None = None, actor_id: uuid.UUID | None = None) -> int:
-    """Durably enqueue the newest transcript batch; never calls a provider."""
-    sessions = [db.get(LiveSession, session_id)] if session_id else db.scalars(select(LiveSession)).all()
+    """Durably enqueue the newest transcript batch; never calls a provider.
+
+    The unfiltered sweep only considers sessions that are still open. It used to
+    walk every session ever created, re-queueing an analysis run for each one
+    whose transcript had not been fully processed, which meant a long-lived
+    database drowned the provider in work for calls that ended days ago and
+    starved the draft the engineer was actually waiting on.
+
+    An explicit ``session_id`` is always honoured, so drafting from an ended
+    session's transcript still works -- that is a person asking, not the sweep.
+    """
+    if session_id:
+        sessions = [db.get(LiveSession, session_id)]
+    else:
+        sessions = db.scalars(select(LiveSession).where(LiveSession.status.in_(SWEEPABLE_SESSION_STATUSES))).all()
     created = 0
     for session in sessions:
         if not session:
@@ -106,12 +127,19 @@ def enqueue_scope_work(db: Session, session_id: uuid.UUID | None = None, actor_i
             run = TextAnalysisRun(id=uuid.uuid4(), organization_id=session.organization_id, project_id=session.project_id,
                 live_session_id=session.id, requested_by_user_id=actor, idempotency_key=key,
                 request_hash=payload_hash(source_payload), request_payload=source_payload,
-                provider="groq", model=settings.groq_model, prompt_version="scope-extraction-v1",
+                provider=settings.text_analysis_provider, model=settings.text_analysis_model, prompt_version="scope-extraction-v1",
                 schema_version="scope-extraction-v1", run_kind="scope", status="queued", max_attempts=MAX_ATTEMPTS,
                 attempts=0, updated_at=utcnow())
             db.add(run)
             db.flush()
             created += 1
+        elif run.status in {"failed", "cancelled"}:
+            # This exact transcript batch already finished badly. Pointing the
+            # session at a dead run would make the sweep and the pointer release
+            # fight each other once a second forever, and nothing would come of
+            # it: the worker only picks up queued runs. Reviving it needs a
+            # person -- Draft or Retry -- or a new line that changes the batch.
+            continue
         state.active_run_id = run.id
         state.updated_at = utcnow()
     db.commit()
@@ -430,22 +458,27 @@ def _failure(exc: Exception) -> tuple[str, str, bool, float | None]:
         if exc.status_code in {503, 504}:
             if "not configured" in detail.lower():
                 return "configuration", "Text analysis is not configured.", False, None
+            if detail == "Text analysis deadline exceeded":
+                # Our own deadline, not the provider's health. Reporting this as a
+                # provider outage was both untrue and retryable, so a run whose
+                # deadline had already passed was requeued to fail instantly again.
+                return "deadline_exceeded", "The analysis ran out of time before it could finish.", False, None
             return "provider_unavailable", "The text analysis provider is temporarily unavailable.", True, None
         if exc.status_code == 502:
             detail = str(exc.detail)
-            if detail.startswith("Groq evidence semantic validation failed"):
+            if detail.startswith(("Groq evidence semantic validation failed", "Gemini evidence semantic validation failed")):
                 return "semantic_validation", detail, False, None
-            if detail == "Groq rejected the configured credentials":
+            if detail in {"Groq rejected the configured credentials", "Gemini rejected the configured credentials"}:
                 return "provider_authentication", "The analysis provider rejected its configured credentials.", False, None
-            if detail.startswith("Groq request rejected"):
+            if detail.startswith(("Groq request rejected", "Gemini request rejected")):
                 return "provider_http_rejected", detail, False, None
-            if detail.startswith("Groq returned malformed"):
+            if detail.startswith(("Groq returned malformed", "Gemini returned malformed")):
                 return "provider_malformed_output", detail, False, None
-            if detail.startswith("Groq returned an invalid analysis structure"):
+            if detail.startswith(("Groq returned an invalid analysis structure", "Gemini returned an invalid analysis structure")):
                 return "schema_validation", detail, False, None
-            if detail.startswith("Groq evidence validation failed"):
+            if detail.startswith(("Groq evidence validation failed", "Gemini evidence validation failed")):
                 return "evidence_validation", detail, False, None
-            if detail.startswith("Groq automation-spec evidence validation failed"):
+            if detail.startswith(("Groq automation-spec evidence validation failed", "Gemini automation-spec evidence validation failed")):
                 return "automation_evidence_validation", detail, False, None
             return "provider_error", "The text analysis provider rejected or returned invalid output.", False, None
         return "provider_error", "The text analysis request failed.", False, None
@@ -493,14 +526,21 @@ async def process_run(run_id: uuid.UUID, owner: str | None = None, analyzer=None
     db = db or SessionLocal()
     run = _claim(run_id, owner, db)
     if not run:
+        logger.info("run %s not claimed (not queued, leased by another worker, or cooling down)", run_id)
         if owns_session:
             db.close()
         return
     attempt = run.attempts
     try:
-        if run.deadline_at and utcnow() >= run.deadline_at:
+        analysis_input = TextAnalysisInput.model_validate(run.request_payload)
+        deadline_at = run.deadline_at
+        # End the read transaction before the provider call. Otherwise the
+        # connection stays "idle in transaction" for the whole Groq request,
+        # holding any locks taken earlier and blocking other workers.
+        db.rollback()
+        if deadline_at and utcnow() >= deadline_at:
             raise HTTPException(status_code=504, detail="Text analysis deadline exceeded")
-        result = await analyzer(get_settings(), TextAnalysisInput.model_validate(run.request_payload))
+        result = await analyzer(get_settings(), analysis_input)
         result_payload = result.model_dump(mode="json") if hasattr(result, "model_dump") else result
         try:
             now = utcnow()
@@ -512,11 +552,13 @@ async def process_run(run_id: uuid.UUID, owner: str | None = None, analyzer=None
                     TextAnalysisRun.attempts == attempt,
                 ).with_for_update())
                 if not current or not current.lease_expires_at or current.lease_expires_at <= now or not current.deadline_at or current.deadline_at <= now:
+                    logger.warning("run %s result discarded: lease or deadline expired before save", run.id)
                     db.rollback()
                     return
                 session = db.get(LiveSession, current.live_session_id)
                 state = db.scalar(select(ScopeExtractionState).where(ScopeExtractionState.session_id == current.live_session_id).with_for_update())
                 if not session or not state or state.active_run_id != current.id:
+                    logger.warning("run %s result discarded: session or extraction state no longer points at this run", run.id)
                     db.rollback()
                     return
                 line_ids = current.request_payload.get("scope_line_ids", [])
@@ -553,7 +595,9 @@ async def process_run(run_id: uuid.UUID, owner: str | None = None, analyzer=None
                          lease_owner=None, lease_expires_at=None, error_code=None, error_message=None)).rowcount
             db.commit()
             if not updated:
+                logger.warning("run %s finished but lost its lease; result not saved", run.id)
                 return
+            logger.info("run %s succeeded (attempt %s)", run.id, attempt)
             if run.run_kind == "scope":
                 enqueue_scope_work(db, session_id=run.live_session_id, actor_id=run.requested_by_user_id)
         finally:
@@ -561,18 +605,28 @@ async def process_run(run_id: uuid.UUID, owner: str | None = None, analyzer=None
                 db.close()
     except Exception as exc:
         code, message, retryable, retry_after = _failure(exc)
+        logger.warning("run %s attempt %s failed: %s (retryable=%s)", run.id, attempt, code, retryable)
         try:
             current = db.scalar(select(TextAnalysisRun).where(TextAnalysisRun.id == run.id).with_for_update().execution_options(populate_existing=True))
             if not current or current.status != "running" or current.lease_owner != owner or current.attempts != attempt:
                 db.rollback()
                 return
             now = utcnow()
-            can_retry = retryable and current.attempts < current.max_attempts and (not current.deadline_at or now < current.deadline_at)
+            delay = retry_after if retry_after is not None else min(30.0, 2 ** max(0, current.attempts - 1)) + random.uniform(0, 0.5)
+            next_attempt_at = now + timedelta(seconds=max(0.0, delay))
+            # A retry scheduled past the run's own deadline cannot succeed: it is
+            # claimed, immediately exceeds the deadline, and fails again. The
+            # provider's Retry-After is routinely longer than DEADLINE_SECONDS, so
+            # this happened on every rate limit. Stop, and keep the real reason.
+            outlives_deadline = bool(current.deadline_at) and next_attempt_at >= current.deadline_at
+            can_retry = retryable and current.attempts < current.max_attempts and not outlives_deadline
             if can_retry:
-                delay = retry_after if retry_after is not None else min(30.0, 2 ** max(0, current.attempts - 1)) + random.uniform(0, 0.5)
                 current.status = "queued"
-                current.retry_after_at = now + timedelta(seconds=max(0.0, delay))
+                current.retry_after_at = next_attempt_at
             else:
+                if retryable and outlives_deadline:
+                    message = (f"{message} The next attempt would have been {int(delay)}s away, "
+                               "past the deadline for this analysis.")
                 current.status = "failed"
                 current.completed_at = now
                 current.retry_after_at = None
@@ -653,15 +707,52 @@ def recover_stale_builds() -> int:
         db.close()
 
 
+def release_finished_scope_runs() -> int:
+    """Clear an extraction pointer whose run has already finished.
+
+    A failed run left ``scope_extraction_states.active_run_id`` set, and
+    ``enqueue_scope_work`` skips any session that still has a pointer. One
+    provider failure therefore wedged that session's drafting permanently: the
+    sweep would not re-enqueue it and the pointer was never cleared by anything.
+    Succeeded runs are released by ``recover_scope_materialization`` once their
+    result is published; this handles the terminal failures it does not see. A
+    foreign key keeps the pointer from dangling, so only its run's status matters.
+    """
+    db = SessionLocal()
+    released = 0
+    try:
+        states = db.scalars(select(ScopeExtractionState).where(
+            ScopeExtractionState.active_run_id.is_not(None)
+        ).with_for_update(skip_locked=True)).all()
+        for state in states:
+            run = db.get(TextAnalysisRun, state.active_run_id)
+            if run is not None and run.status not in {"failed", "cancelled"}:
+                continue
+            reason = "no longer exists" if run is None else run.status
+            logger.info("session %s: releasing extraction pointer to run %s (%s)",
+                        state.session_id, state.active_run_id, reason)
+            state.active_run_id = None
+            state.updated_at = utcnow()
+            released += 1
+        db.commit()
+        return released
+    finally:
+        db.close()
+
+
 def recover_scope_materialization() -> int:
     """Publish already-validated scope results without repeating the provider call."""
     db = SessionLocal()
     count = 0
     try:
+        # Only runs a session still points at can be published. Without this the
+        # sweep locked every succeeded run in the database on every poll.
         rows = db.scalars(select(TextAnalysisRun).where(
             TextAnalysisRun.run_kind == "scope",
             TextAnalysisRun.status == "succeeded",
             TextAnalysisRun.result.is_not(None),
+            TextAnalysisRun.id.in_(select(ScopeExtractionState.active_run_id).where(
+                ScopeExtractionState.active_run_id.is_not(None))),
         ).order_by(TextAnalysisRun.created_at).with_for_update(skip_locked=True)).all()
         from app.live_routes import _materialize_scope_result
         for run in rows:
@@ -691,9 +782,11 @@ def recover_scope_materialization() -> int:
 
 async def worker_loop() -> None:
     owner = f"{socket.gethostname()}-{os.getpid()}"
+    logger.info("worker %s started; polling for queued builds and analysis runs", owner)
     while True:
         recover_stale_runs()
         recover_stale_builds()
+        release_finished_scope_runs()
         recover_scope_materialization()
         # This also discovers lines committed immediately before an API crash,
         # when the API background task never ran.
@@ -715,12 +808,19 @@ async def worker_loop() -> None:
         finally:
             db.close()
         if build:
+            logger.info("claiming build %s", build)
             await process_automation_build(build, owner)
         elif run:
+            logger.info("claiming analysis run %s", run)
             await process_run(run, owner)
         else:
             await asyncio.sleep(POLL_SECONDS)
 
 
 if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    _probe = SessionLocal()
+    _url = _probe.bind.url
+    _probe.close()
+    logger.info("worker database: host=%s database=%s", _url.host, _url.database)
     asyncio.run(worker_loop())
