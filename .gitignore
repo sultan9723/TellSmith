@@ -2,6 +2,12 @@
 .env
 **/.env
 !.env.example
+# Local environment files and credentials (examples remain tracked).
+services/api/.env
+services/agent/.env
+apps/web/.env.local
+*.pem
+*.key
 **/__pycache__/
 **/.pytest_cache/
 **/.ruff_cache/

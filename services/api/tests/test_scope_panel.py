@@ -67,7 +67,7 @@ def _account(client: TestClient, prefix: str):
 
 
 def test_scope_items_preserve_evidence_and_replay_tombstones(monkeypatch):
-    monkeypatch.setattr("app.live_routes.get_settings", lambda: Settings(livekit_url="http://livekit", livekit_api_key="key", livekit_api_secret="secret"))
+    monkeypatch.setattr("app.live_routes.get_settings", lambda: Settings(livekit_url="http://livekit", livekit_api_key="test-livekit-key", livekit_api_secret="test-only-livekit-secret-1234567890"))
     monkeypatch.setattr("app.live_routes.call_media", lambda *args, **kwargs: None)
     with TestClient(app) as client:
         headers, session = _account(client, "scope")
@@ -122,7 +122,7 @@ def test_transcript_line_is_immutable_evidence_after_first_acceptance(monkeypatc
 
 
 def test_scope_lock_requires_explicit_bound_engineer(monkeypatch):
-    monkeypatch.setattr("app.live_routes.get_settings", lambda: Settings(livekit_url="http://livekit", livekit_api_key="key", livekit_api_secret="secret"))
+    monkeypatch.setattr("app.live_routes.get_settings", lambda: Settings(livekit_url="http://livekit", livekit_api_key="test-livekit-key", livekit_api_secret="test-only-livekit-secret-1234567890"))
     monkeypatch.setattr("app.live_routes.call_media", lambda *args, **kwargs: None)
     with TestClient(app) as engineer, TestClient(app) as other:
         engineer_headers, session = _account(engineer, "engineer")

@@ -1032,9 +1032,9 @@ export default function LiveWorkspace({ params }: { params: Promise<{ projectId:
                 </div>
               )}
 
-              {(
+              {tab !== "approved" && (
                 <div className="scope-grid" style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-                  {(tab === "proposed" ? reviewCards : approvedScope).map(renderScopeCard)}
+                  {reviewCards.map(renderScopeCard)}
                   {visibleCount === 0 && <p className="ws-empty-line">{tab === "proposed" ? "Nothing to review yet" : "Nothing approved yet"}</p>}
                   {tab === "proposed" && openQuestions.length > 0 && (
                     <div className="stack" style={{ gap: 8, paddingTop: 8 }}>
