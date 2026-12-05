@@ -1,15 +1,25 @@
 "use client";
 
 import Link from "next/link";
-import { useMemo, useState } from "react";
-import { LogoMark, IconCheck, IconList, IconLock, IconScreen, IconX } from "@/components/ui/icons";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { AnimatePresence, MotionConfig, motion, useReducedMotion } from "framer-motion";
+import { LogoMark, IconCheck, IconList, IconLock, IconScreen, IconSpinner, IconX } from "@/components/ui/icons";
 import { EmptyState, type ReqStatus } from "@/components/ui/primitives";
 import {
-  DiagRow, DiagnosticsDrawer, FlowPreview, Readiness, ReqTabs, RequirementCard, TranscriptGroups, revealLine,
-  type FlowGroup, type FlowStep, type TranscriptGroupView,
+  DiagRow, DiagnosticsDrawer, FlowPreview, Readiness, ReqTabs, RequirementCard,
+  type FlowGroup, type FlowStep,
 } from "./parts";
+import { PlayerControls, ProgressLine, StreamedText, type PlayerMode } from "./demo-motion";
+import { useStoryPlayer } from "./demo-player";
+import { BuildRun } from "./demo-build";
+import { buildStepDelay, buildStory, nextBuild, type Build, type StoryState } from "./demo-story";
 
-/* A recorded sample call. Everything on this screen is local state; nothing is sent anywhere. */
+/*
+ * A recorded sample call. Everything on this screen is local state; nothing is sent anywhere.
+ * On /demo the call plays by itself (see demo-story.ts). Any click takes over: the call
+ * pauses where it is and the visitor drives. On the landing page it is a frame inside the hero:
+ * `ambient` plays the story on a loop while it is on screen; `still` is a frozen frame.
+ */
 
 type Person = { name: string; role: string; short: string; initials: string; you?: boolean };
 const PEOPLE: Record<string, Person> = {
@@ -34,6 +44,11 @@ const LINES = [
   { id: "l13", sp: "dana", t: "11:02", text: "Let me think about that one." },
   { id: "l14", sp: "sam", t: "11:30", text: "I’m assuming wholesale accounts follow different rules?" },
 ];
+
+/** Said at the very end of the story: the client confirms wholesale accounts are out. */
+const FINAL_LINE = { id: "l15", sp: "priya", t: "12:40", text: "Wholesale goes through a separate process, so yes, leave those out." };
+const STORY_LINES = [...LINES, FINAL_LINE];
+const EVENTS = buildStory(STORY_LINES, FINAL_LINE.id);
 
 type Req = { id: string; title: string; line: string | null; time?: string; missing?: string };
 const REQS: Req[] = [
@@ -67,52 +82,134 @@ const EMPTY: Record<ReqStatus, [string, string]> = {
   approved: ["Nothing approved yet", "Approve a requirement when the client confirms it on the call."],
 };
 
-const lineById = Object.fromEntries(LINES.map(l => [l.id, l]));
+const lineById = Object.fromEntries(STORY_LINES.map(l => [l.id, l]));
 
-export function DemoWorkspace({ still = false }: { still?: boolean }) {
-  const [tab, setTab] = useState<ReqStatus>(still ? "approved" : "proposed");
-  const [activeLine, setActiveLine] = useState<string | null>(still ? "l5" : "l10");
+/** Everything the screen shows that changes while the call plays. */
+type View = {
+  lines: number;
+  active: string | null;
+  tab: ReqStatus;
+  reqs: Record<string, ReqState & { line: string | null }>;
+  pressing: string | null;
+  dropped: string | null;
+  build: Build;
+};
+
+const STILL_VIEW: View = {
+  lines: LINES.length, active: "l5", tab: "approved", pressing: null, dropped: null, build: { phase: "idle", cases: 0 },
+  reqs: Object.fromEntries(REQS.map(r => [r.id, { ...INITIAL[r.id], line: r.line }])),
+};
+
+function viewFromStory(s: StoryState): View {
+  const reqs: View["reqs"] = {};
+  for (const [id, r] of Object.entries(s.reqs)) {
+    reqs[id] = { status: r.status, line: r.line, approvedText: r.status === "approved" ? "Approved by the client on the call" : undefined };
+  }
+  return { lines: s.lines, active: s.active, tab: s.tab, reqs, pressing: s.pressing, dropped: s.notice, build: s.build };
+}
+
+/**
+ * Scroll a column so the element sits in the middle, without moving the page.
+ * The landing-page frame is scaled with a CSS transform, so measure in the column's own pixels.
+ */
+function centerIn(container: HTMLElement, el: HTMLElement) {
+  const c = container.getBoundingClientRect();
+  const e = el.getBoundingClientRect();
+  const k = container.clientHeight ? c.height / container.clientHeight : 1;
+  const offset = (e.top - c.top) / k - (container.clientHeight - e.height / k) / 2;
+  container.scrollTo({ top: container.scrollTop + offset, behavior: "smooth" });
+}
+
+export function DemoWorkspace({ still = false, ambient = false }: { still?: boolean; ambient?: boolean }) {
+  const reduce = useReducedMotion() ?? false;
+  const rootRef = useRef<HTMLDivElement>(null);
+  // Ambient: show the frozen frame until the hero is on screen, then play the call on a loop while it stays visible.
+  const [visible, setVisible] = useState(false);
+  const [started, setStarted] = useState(false);
+  useEffect(() => {
+    if (!ambient || !rootRef.current) return;
+    const observer = new IntersectionObserver(([entry]) => {
+      setVisible(entry.isIntersecting);
+      if (entry.isIntersecting) setStarted(true);
+    }, { threshold: 0.35 });
+    observer.observe(rootRef.current);
+    return () => observer.disconnect();
+  }, [ambient]);
+  const showStill = still || (ambient && (!started || reduce));
+  const interactive = !still && !ambient;
+
+  const player = useStoryPlayer(EVENTS, { enabled: !showStill && (!ambient || visible), reducedMotion: reduce && !ambient, loop: ambient });
+  // `manual` is the visitor's own copy of the screen once they click anything.
+  const [manual, setManual] = useState<View | null>(null);
   const [sample, setSample] = useState<"small" | "large">("large");
-  const [reqs, setReqs] = useState(INITIAL);
-  const [dropped, setDropped] = useState<string | null>(null);
+  const storyView = useMemo(() => viewFromStory(player.state), [player.state]);
+  const view = showStill ? STILL_VIEW : manual ?? storyView;
+  const driving = !showStill && manual === null;
 
-  const setReq = (id: string, patch: Partial<ReqState>) => setReqs(old => ({ ...old, [id]: { ...old[id], ...patch } }));
-  const focusLine = (lineId: string) => { setActiveLine(lineId); if (!still) revealLine(`demo-line-${lineId}`); };
+  const transcriptRef = useRef<HTMLDivElement>(null);
+  const reqsRef = useRef<HTMLDivElement>(null);
+  const buildRef = useRef<HTMLDivElement>(null);
+  const prevLines = useRef(0);
+  const prevCards = useRef(0);
+
+  /** Any click pauses the story and hands the screen to the visitor, exactly as it was. */
+  const edit = (fn: (v: View) => View) => { player.pause(); setManual(prev => fn(prev ?? storyView)); };
+  const setReq = (id: string, patch: Partial<ReqState>) => edit(v => ({ ...v, reqs: { ...v.reqs, [id]: { ...v.reqs[id], ...patch } } }));
+  const focusLine = (lineId: string) => edit(v => ({ ...v, active: lineId }));
+  const replay = () => { setManual(null); player.replay(); };
+  const sendToBuild = () => edit(v => ({ ...v, build: { phase: "compiling", cases: 0 } }));
+
+  // When the visitor starts a build themselves, step it forward on a timer.
+  useEffect(() => {
+    if (!manual || showStill) return;
+    const { phase } = manual.build;
+    if (phase !== "compiling" && phase !== "testing") return;
+    const timer = window.setTimeout(() => setManual(m => (m ? { ...m, build: nextBuild(m.build) } : m)), buildStepDelay(manual.build));
+    return () => window.clearTimeout(timer);
+  }, [manual, showStill]);
 
   const groups = useMemo(() => {
-    const out: TranscriptGroupView[] = [];
-    for (const l of LINES) {
-      const view = { key: l.id, time: l.t, text: l.text, domId: `demo-line-${l.id}` };
+    const out: { key: string; name: string; role: string; you?: boolean; lines: (typeof STORY_LINES)[number][] }[] = [];
+    for (const l of STORY_LINES.slice(0, view.lines)) {
       const last = out[out.length - 1];
-      if (last && last.key.startsWith(`${l.sp}:`)) last.lines.push(view);
+      if (last && last.key.startsWith(`${l.sp}:`)) last.lines.push(l);
       else {
         const p = PEOPLE[l.sp];
-        out.push({ key: `${l.sp}:${l.id}`, name: p.name, role: p.role, initials: p.initials, you: p.you, lines: [view] });
+        out.push({ key: `${l.sp}:${l.id}`, name: p.name, role: p.role, you: p.you, lines: [l] });
       }
     }
     return out;
-  }, []);
+  }, [view.lines]);
 
-  const live = REQS.filter(r => reqs[r.id].status !== "dropped");
-  const count = (s: ReqStatus) => live.filter(r => reqs[r.id].status === s).length;
+  const present = REQS.filter(r => view.reqs[r.id]);
+  const live = present.filter(r => view.reqs[r.id].status !== "dropped");
+  const count = (s: ReqStatus) => live.filter(r => view.reqs[r.id].status === s).length;
   const tabs = (Object.keys(TAB_LABEL) as ReqStatus[]).map(id => ({ id, label: TAB_LABEL[id], count: count(id) }));
-  const cards = live.filter(r => reqs[r.id].status === tab);
+  const cards = live.filter(r => view.reqs[r.id].status === view.tab);
+  const tab = view.tab;
 
   const approvedN = count("approved");
   const waitingN = count("proposed") + count("locked");
   const evidenceN = count("evidence");
   const left = live.length - approvedN;
+  const callOver = view.lines >= STORY_LINES.length;
+  const canSend = left === 0 && live.length > 0 && callOver;
   const segments: ("ok" | "wait" | "warn")[] = [
     ...Array(approvedN).fill("ok"), ...Array(waitingN).fill("wait"), ...Array(evidenceN).fill("warn"),
   ];
   const summaryParts = [waitingN && `${waitingN} waiting for the client`, evidenceN && `${evidenceN} need${evidenceN === 1 ? "s" : ""} evidence`].filter(Boolean);
+  const buildPhase = view.build.phase;
+  const building = buildPhase === "compiling" || buildPhase === "testing";
+  const readinessSummary = live.length === 0 ? "Requirements appear here as the call goes on."
+    : canSend ? "Every requirement is approved by the client."
+    : summaryParts.join(" · ") || "Listening for more requirements.";
 
   const large = sample === "large";
   const step = (reqId: string, label: string, detail: string, branch: "all" | "yes" | "no"): FlowStep | null => {
-    const s = reqs[reqId].status;
-    if (s === "dropped") return null;
-    const r = REQS.find(x => x.id === reqId)!;
-    const line = r.line ? lineById[r.line] : null;
+    const rs = view.reqs[reqId];
+    if (!rs || rs.status === "dropped") return null;
+    const s = rs.status;
+    const line = rs.line ? lineById[rs.line] : null;
     const on = s === "approved";
     const inBranch = branch === "all" || (branch === "yes" && large) || (branch === "no" && !large);
     return {
@@ -140,11 +237,57 @@ export function DemoWorkspace({ still = false }: { still?: boolean }) {
     { key: "no", label: "Otherwise", active: !large, steps: keep([step("r3", "Issue the refund the same day", "As it works today", "no")]) },
   ];
 
-  const droppedReq = dropped ? REQS.find(r => r.id === dropped) : null;
+  const droppedReq = view.dropped ? REQS.find(r => r.id === view.dropped) : null;
+
+  const mode: PlayerMode = !driving ? "manual" : player.done ? "done" : player.running ? "running" : "paused";
+  const latestLineId = view.lines > 0 ? STORY_LINES[view.lines - 1].id : null;
+
+  // Screen-reader announcement for the moments that matter.
+  const [verb, reqId] = driving ? player.label.split(" ") : ["", ""];
+  const announced = REQS.find(r => r.id === reqId);
+  const announcement = announced && verb === "approve" ? `Approved: ${announced.title}`
+    : announced && reqId === "r7" && verb === "drop" ? `Dropped: ${announced.title}` : "";
+
+  // Follow the call: new lines scroll into view, and so does the line a requirement quotes.
+  useEffect(() => {
+    if (showStill || manual) return;
+    const el = transcriptRef.current;
+    if (el && view.lines > prevLines.current) el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+    prevLines.current = view.lines;
+  }, [showStill, manual, view.lines]);
+  useEffect(() => {
+    if (showStill || !view.active) return;
+    const container = transcriptRef.current;
+    const el = document.getElementById(`demo-line-${view.active}`);
+    if (container && el) centerIn(container, el);
+  }, [showStill, view.active]);
+  useEffect(() => {
+    if (showStill || manual) return;
+    const el = reqsRef.current;
+    if (el && cards.length > prevCards.current) el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+    prevCards.current = cards.length;
+  }, [showStill, manual, cards.length]);
+  // When the build passes, bring the finished workflow into view.
+  useEffect(() => {
+    if (showStill || buildPhase !== "passed") return;
+    const timer = window.setTimeout(() => {
+      const container = buildRef.current;
+      const el = document.getElementById("demo-workflow");
+      if (!container || !el) return;
+      const c = container.getBoundingClientRect();
+      const k = container.clientHeight ? c.height / container.clientHeight : 1;
+      container.scrollTo({ top: container.scrollTop + (el.getBoundingClientRect().top - c.top) / k - 12, behavior: "smooth" });
+    }, 900);
+    return () => window.clearTimeout(timer);
+  }, [showStill, buildPhase]);
+  useEffect(() => {
+    if (!showStill) reqsRef.current?.scrollTo({ top: 0 });
+  }, [showStill, tab]);
 
   return (
-    <div className="ws">
-      <header className="ws-top">
+    <MotionConfig reducedMotion="user">
+    <div className="ws" ref={rootRef}>
+      <header className="ws-top" style={{ position: "relative" }}>
         <Link href="/" aria-label="TellSmith home" style={{ display: "flex" }}><LogoMark /></Link>
         <nav aria-label="Breadcrumb" className="ws-crumbs">
           <Link href="/">Sample call</Link>
@@ -153,6 +296,7 @@ export function DemoWorkspace({ still = false }: { still?: boolean }) {
         </nav>
         <span className="badge badge-outline"><span className="dot dot-live" />Live · <span className="tnum">12:48</span></span>
         <div className="ws-top-actions">
+          {interactive && <PlayerControls mode={mode} onPlay={player.play} onPause={player.pause} onReplay={replay} onSkip={player.skip} />}
           <div style={{ display: "flex", alignItems: "center", gap: 4 }} aria-label="3 people on the call" role="img">
             <span className="avatar" title="Dana Ortiz">DO</span>
             <span className="avatar" title="Priya Shah">PS</span>
@@ -161,24 +305,48 @@ export function DemoWorkspace({ still = false }: { still?: boolean }) {
           <button type="button" className="btn btn-secondary btn-sm"><IconScreen />Show to client</button>
           <Link href="/" className="btn btn-danger-outline btn-sm">Leave demo</Link>
         </div>
+        {interactive && <ProgressLine fraction={player.total ? player.step / player.total : 0} />}
       </header>
+      <p className="sr-only" role="status" aria-live="polite">{announcement}</p>
 
       <main className="ws-cols">
         <section className="ws-col" aria-labelledby="demo-transcript">
           <div className="ws-col-head">
             <h2 className="ws-col-title" id="demo-transcript">Transcript</h2>
-            <span className="cap tnum">{LINES.length} lines</span>
+            <span className="cap tnum">{view.lines} lines</span>
             <span className="cap" style={{ marginLeft: "auto", display: "inline-flex", alignItems: "center", gap: 6 }}><span className="dot dot-live" />Following live</span>
           </div>
-          <div className="ws-col-body" style={{ paddingLeft: 12, paddingRight: 12 }}>
-            <TranscriptGroups groups={groups} activeKey={activeLine} />
-            <div className="t-group">
-              <div className="t-group-head">
-                <span className="avatar" aria-hidden>PS</span><span className="t-name">Priya Shah</span><span className="cap">Client · Finance</span>
-                <span className="cap" style={{ marginLeft: "auto" }}>Speaking</span>
+          <div className="ws-col-body" ref={transcriptRef} style={{ paddingLeft: 12, paddingRight: 12 }}>
+            {view.lines === 0 && <p className="cap" style={{ padding: "16px 8px" }}>The call is starting…</p>}
+            {groups.map(group => (
+              <motion.div className="t-group" key={group.key} initial={showStill ? false : { opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.3, ease: [0.22, 1, 0.36, 1] }}>
+                <div className="t-group-head">
+                  <span className="t-name" data-you={group.you ? "true" : undefined}>{group.name}</span>
+                  {group.role && <span className="cap">{group.role}</span>}
+                </div>
+                {group.lines.map((line, index) => (
+                  <motion.div
+                    key={line.id} id={`demo-line-${line.id}`} className="t-line" data-active={view.active === line.id}
+                    initial={showStill || index === 0 ? false : { opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.28, ease: [0.22, 1, 0.36, 1] }}
+                  >
+                    <span className="t-time">{line.t}</span>
+                    <span>
+                      {showStill ? line.text : <StreamedText text={line.text} />}
+                      {driving && player.running && latestLineId === line.id && <span className="caret" aria-hidden />}
+                    </span>
+                  </motion.div>
+                ))}
+              </motion.div>
+            ))}
+            {showStill && (
+              <div className="t-group">
+                <div className="t-group-head">
+                  <span className="t-name">Priya Shah</span><span className="cap">Client · Finance</span>
+                  <span className="cap" style={{ marginLeft: "auto" }}>Speaking</span>
+                </div>
+                <div className="t-line"><span className="t-time">12:40</span><span className="muted">Wholesale goes through a separate process, so yes, leave those<span className="caret" aria-hidden /></span></div>
               </div>
-              <div className="t-line"><span className="t-time">12:40</span><span className="muted">Wholesale goes through a separate process, so yes, leave those<span className="caret" aria-hidden /></span></div>
-            </div>
+            )}
           </div>
         </section>
 
@@ -188,69 +356,96 @@ export function DemoWorkspace({ still = false }: { still?: boolean }) {
               <h2 className="ws-col-title" id="demo-reqs">Requirements</h2>
               <span className="cap">Drafted from the call. Each one quotes the client.</span>
             </div>
-            <ReqTabs tabs={tabs} value={tab} onChange={setTab} label="Requirement status" panelId="demo-panel" />
+            <ReqTabs tabs={tabs} value={tab} onChange={id => edit(v => ({ ...v, tab: id }))} label="Requirement status" panelId="demo-panel" />
           </div>
-          <div className="ws-col-body" id="demo-panel" role="tabpanel" aria-labelledby={`tab-demo-panel-${tab}`}>
-            <div className="ws-reqs-list">
-              {cards.map(r => {
-                const s = reqs[r.id];
-                const status = s.status as ReqStatus;
-                const line = r.line ? lineById[r.line] : null;
-                const person = line ? PEOPLE[line.sp] : null;
-                return (
-                  <RequirementCard
-                    key={r.id} status={status} time={line?.t ?? r.time} title={r.title}
-                    quote={line && person ? { text: line.text, speaker: person.name, role: person.short, time: line.t, active: activeLine === line.id, onShow: () => focusLine(line.id) } : null}
-                    missing={r.missing}
-                  >
-                    {s.flagged && status !== "approved" && <p className="btn-hint" style={{ color: "var(--warning)" }}>Marked as needs work. Ask the client to say it again in their own words.</p>}
-                    {status !== "approved" ? (
-                      <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                        <div className="card-actions">
-                          <button type="button" className="btn btn-primary btn-sm" disabled={!line} aria-describedby={!line ? `why-${r.id}` : undefined}
-                            onClick={() => setReq(r.id, { status: "approved", flagged: false, approvedText: "Approved on the call at 12:48" })}>
-                            {line ? <IconCheck /> : <IconLock />}Approve
-                          </button>
-                          <button type="button" className="btn btn-secondary btn-sm" onClick={() => setReq(r.id, { status: "evidence", flagged: true })}>Needs work</button>
-                          <button type="button" className="btn btn-danger btn-sm" style={{ marginLeft: "auto" }}
-                            onClick={() => { setReq(r.id, { status: "dropped", prev: status }); setDropped(r.id); }}>Drop</button>
-                        </div>
-                        {!line && <span className="btn-hint" id={`why-${r.id}`}>Add a supporting quote to approve this.</span>}
-                      </div>
-                    ) : (
-                      <div style={{ display: "flex", alignItems: "center", gap: 8 }} className="btn-hint">
-                        <span>{s.approvedText}</span>
-                        <button type="button" className="btn btn-ghost btn-sm" style={{ marginLeft: "auto" }} onClick={() => setReq(r.id, { status: "locked" })}>Undo</button>
-                      </div>
-                    )}
-                  </RequirementCard>
-                );
-              })}
+          <div className="ws-col-body" ref={reqsRef} id="demo-panel" role="tabpanel" aria-labelledby={`tab-demo-panel-${tab}`}>
+            <div className="ws-reqs-list" style={{ position: "relative" }}>
+              <AnimatePresence initial={false} mode="popLayout">
+                {cards.map((r, index) => {
+                  const s = view.reqs[r.id];
+                  const status = s.status as ReqStatus;
+                  const line = s.line ? lineById[s.line] : null;
+                  const person = line ? PEOPLE[line.sp] : null;
+                  const pressing = view.pressing === r.id;
+                  return (
+                    <motion.div
+                      key={r.id} layout="position"
+                      initial={{ opacity: 0, y: 16, scale: 0.98 }}
+                      animate={{ opacity: 1, y: 0, scale: 1, transition: { duration: 0.34, ease: [0.22, 1, 0.36, 1], delay: Math.min(index, 6) * 0.05 } }}
+                      exit={{ opacity: 0, x: 32, scale: 0.98, transition: { duration: 0.22, ease: "easeIn" } }}
+                    >
+                      <RequirementCard
+                        status={status} time={line?.t ?? r.time} title={r.title}
+                        quote={line && person ? { text: line.text, speaker: person.name, role: person.short, time: line.t, active: view.active === line.id, onShow: () => focusLine(line.id) } : null}
+                        missing={r.missing}
+                      >
+                        {s.flagged && status !== "approved" && <p className="btn-hint" style={{ color: "var(--warning)" }}>Marked as needs work. Ask the client to say it again in their own words.</p>}
+                        {status !== "approved" ? (
+                          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                            <div className="card-actions">
+                              <button type="button" className="btn btn-primary btn-sm" disabled={!line} aria-describedby={!line ? `why-${r.id}` : undefined}
+                                style={pressing ? { transform: "scale(0.95)", boxShadow: "0 0 0 4px var(--accent-subtle)", transition: "transform .15s, box-shadow .15s" } : { transition: "transform .15s, box-shadow .15s" }}
+                                onClick={() => setReq(r.id, { status: "approved", flagged: false, approvedText: "Approved on the call at 12:48" })}>
+                                {line ? <IconCheck /> : <IconLock />}Approve
+                              </button>
+                              <button type="button" className="btn btn-secondary btn-sm" onClick={() => setReq(r.id, { status: "evidence", flagged: true })}>Needs work</button>
+                              <button type="button" className="btn btn-danger btn-sm" style={{ marginLeft: "auto" }}
+                                onClick={() => edit(v => ({ ...v, reqs: { ...v.reqs, [r.id]: { ...v.reqs[r.id], status: "dropped", prev: status } }, dropped: r.id }))}>Drop</button>
+                            </div>
+                            {!line && <span className="btn-hint" id={`why-${r.id}`}>Add a supporting quote to approve this.</span>}
+                          </div>
+                        ) : (
+                          <div style={{ display: "flex", alignItems: "center", gap: 8 }} className="btn-hint">
+                            <span>{s.approvedText}</span>
+                            <button type="button" className="btn btn-ghost btn-sm" style={{ marginLeft: "auto" }} onClick={() => setReq(r.id, { status: "locked" })}>Undo</button>
+                          </div>
+                        )}
+                      </RequirementCard>
+                    </motion.div>
+                  );
+                })}
+              </AnimatePresence>
               {cards.length === 0 && <EmptyState icon={<IconList size={18} />} title={EMPTY[tab][0]}>{EMPTY[tab][1]}</EmptyState>}
             </div>
           </div>
-          {droppedReq && (
-            <div className="toast" role="status">
-              <span style={{ flex: "1 1 auto", minWidth: 0, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>Dropped “{droppedReq.title}”</span>
-              <button type="button" className="btn btn-sm" style={{ background: "var(--gray-800)" }}
-                onClick={() => { setReq(droppedReq.id, { status: reqs[droppedReq.id].prev ?? "proposed" }); setDropped(null); }}>Undo</button>
-              <button type="button" className="btn btn-sm" aria-label="Dismiss" onClick={() => setDropped(null)}><IconX /></button>
-            </div>
-          )}
+          <AnimatePresence>
+            {droppedReq && (
+              <motion.div key="toast" className="toast" role="status"
+                initial={{ opacity: 0, y: 16 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: 16 }} transition={{ duration: 0.22 }}>
+                <span style={{ flex: "1 1 auto", minWidth: 0, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>Dropped “{droppedReq.title}”</span>
+                <button type="button" className="btn btn-sm" style={{ background: "var(--gray-800)" }}
+                  onClick={() => edit(v => {
+                    const cur = v.reqs[droppedReq.id];
+                    const back = cur.prev ?? (cur.line ? "proposed" : "evidence");
+                    return { ...v, reqs: { ...v.reqs, [droppedReq.id]: { ...cur, status: back } }, dropped: null };
+                  })}>Undo</button>
+                <button type="button" className="btn btn-sm" aria-label="Dismiss" onClick={() => edit(v => ({ ...v, dropped: null }))}><IconX /></button>
+              </motion.div>
+            )}
+          </AnimatePresence>
         </section>
 
         <section className="ws-col" aria-labelledby="demo-build">
           <div className="ws-col-head"><h2 className="ws-col-title" id="demo-build">Build</h2></div>
-          <div className="ws-col-body" style={{ display: "flex", flexDirection: "column", gap: 24 }}>
+          <div className="ws-col-body" ref={buildRef} style={{ display: "flex", flexDirection: "column", gap: 24 }}>
             <Readiness
-              title={left === 0 ? "Ready to build" : "Build readiness"} approved={approvedN} total={live.length} segments={segments}
-              summary={left === 0 ? "Every requirement is approved by the client." : summaryParts.join(" · ")}
+              title={buildPhase === "passed" ? "Build passed" : canSend ? "Ready to build" : "Build readiness"} approved={approvedN} total={live.length} segments={segments}
+              summary={readinessSummary}
             >
               <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 4 }}>
-                <button type="button" className="btn btn-primary btn-sm" disabled={left !== 0} style={{ alignSelf: "flex-start" }} aria-describedby="demo-send-hint">Send to build</button>
-                {left !== 0 && <span className="btn-hint" id="demo-send-hint">Approve or drop the remaining {left} requirement{left === 1 ? "" : "s"} to send this to build.</span>}
+                <button type="button" className="btn btn-primary btn-sm" disabled={!canSend || building || buildPhase === "passed"} onClick={sendToBuild}
+                  style={{ alignSelf: "flex-start", transition: "transform .15s, box-shadow .15s", ...(buildPhase === "ready" ? { transform: "scale(0.95)", boxShadow: "0 0 0 4px var(--accent-subtle)" } : {}) }}
+                  aria-describedby={!canSend ? "demo-send-hint" : undefined}>
+                  {building ? <><IconSpinner size={14} />Building…</> : buildPhase === "passed" ? <><IconCheck />Build passed</> : "Send to build"}
+                </button>
+                {!canSend && (
+                  <span className="btn-hint" id="demo-send-hint">
+                    {left !== 0 ? `Approve or drop the remaining ${left} requirement${left === 1 ? "" : "s"} to send this to build.` : "Send to build opens once the call has covered everything."}
+                  </span>
+                )}
               </div>
             </Readiness>
+            <BuildRun phase={buildPhase} cases={view.build.cases} requirements={approvedN} />
             <div className="ws-divider" />
             <div className="ws-section" style={{ gap: 16 }}>
               <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
@@ -275,5 +470,6 @@ export function DemoWorkspace({ still = false }: { still?: boolean }) {
         <DiagRow label="Preview" detail={`Built from ${approvedN} approved requirements`} tone="ok" status="Normal" />
       </DiagnosticsDrawer>
     </div>
+    </MotionConfig>
   );
 }
