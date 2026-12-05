@@ -12,6 +12,8 @@ quote, and a build runs against defined test cases before it counts.
 > and on a bounded lead-routing scenario. It has **not** been run on a real
 > client call. See [What is and isn't proven](#what-is-and-isnt-proven).
 
+![TellSmith landing page with the sample call playing in the hero](docs/screenshots/01-landing.png)
+
 ## How it works
 
 1. **Listen.** The browser shares a meeting tab's audio, mixes in the
@@ -47,6 +49,15 @@ npm.cmd install
 npm.cmd run dev
 # open http://localhost:3000/demo
 ```
+
+Screenshots of the demo (sample data, captured from a production build):
+
+| | |
+|---|---|
+| ![Requirements drafted from the call, each with the client's quote](docs/screenshots/02-call-requirements.png) | ![All seven requirements approved, Send to build enabled](docs/screenshots/03-approved.png) |
+| **Propose.** Each requirement quotes the client and links back to the transcript. | **Approve.** Seven of seven approved on the call; the build is now allowed. |
+| ![Build passed, five of five sample cases](docs/screenshots/04-build-passed.png) | ![Workflow drawn in the style of an n8n canvas](docs/screenshots/05-workflow.png) |
+| **Build.** Five sample cases run against the approved scope. | **Workflow preview.** A drawing, not a live n8n instance. |
 
 ## Architecture
 
