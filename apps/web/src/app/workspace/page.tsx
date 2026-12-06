@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { FormEvent, useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
-import { ApiError, Organization, Project, User, createOrganization, createProject, currentUser, logout, organizations, projects, refreshCsrf, updateProject } from "@/lib/api";
+import { ApiError, Member, MemberRole, Organization, Project, User, addMember, createOrganization, createProject, currentUser, logout, members as listMembers, organizations, projects, refreshCsrf, updateProject } from "@/lib/api";
 import { BusyLabel, EmptyState, ErrorNotice, Logo } from "@/components/ui/primitives";
 import { IconChevronRight, IconMic, IconPlus, IconSpinner } from "@/components/ui/icons";
 
@@ -11,7 +11,8 @@ const slugify = (value: string) => value.toLowerCase().trim().replace(/[^a-z0-9]
 
 function friendly(reason: unknown, fallback: string): string {
   if (reason instanceof ApiError) {
-    if (reason.status === 409) return "That name is already in use. Try a different one.";
+    if (reason.status === 409) return "That name or person is already in use here. Try a different one.";
+    if (reason.status === 404) return "No TellSmith account uses that email. Ask them to register first, then add them.";
     if (reason.status === 403) return "You don’t have permission to do that in this workspace.";
     if (reason.status >= 500) return "TellSmith couldn’t finish that just now. Try again in a moment.";
     return reason.message || fallback;
@@ -37,9 +38,13 @@ export default function WorkspacePage() {
   const [addingProject, setAddingProject] = useState(false);
   const [editing, setEditing] = useState<Project | null>(null);
   const [saving, setSaving] = useState(false);
+  const [team, setTeam] = useState<Member[] | null>(null);
+  const [teamNote, setTeamNote] = useState<string | null>(null);
 
   const loadProjects = async (org: Organization) => {
-    setActive(org); setEditing(null); setAddingProject(false); setProjectsLoading(true);
+    setActive(org); setEditing(null); setAddingProject(false); setProjectsLoading(true); setTeam(null); setTeamNote(null);
+    // Only owners and admins can list members; for anyone else the panel simply stays hidden.
+    listMembers(org.id).then(setTeam).catch(() => setTeam(null));
     try { setItems(await projects(org.id)); }
     catch (reason) { setError(friendly(reason, "Could not load this client’s calls.")); }
     finally { setProjectsLoading(false); }
@@ -105,6 +110,21 @@ export default function WorkspacePage() {
       const saved = await updateProject(active.id, editing.id, { name: String(data.get("name")).trim(), description: String(data.get("description") ?? "").trim() || null });
       setItems(old => old.map(item => item.id === saved.id ? saved : item)); setEditing(null);
     } catch (reason) { setError(friendly(reason, "Could not save changes.")); }
+    finally { setSaving(false); }
+  };
+
+  const invite = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!active) return;
+    const form = event.currentTarget;
+    const data = new FormData(form);
+    const email = String(data.get("email")).trim();
+    if (!email) return;
+    setSaving(true); setError(null); setTeamNote(null);
+    try {
+      const added = await addMember(active.id, email, String(data.get("role")) as MemberRole);
+      setTeam(old => [...(old ?? []), added]); setTeamNote(`${added.email} was added as ${added.role}. They can open this client’s calls now.`); form.reset();
+    } catch (reason) { setError(friendly(reason, "Could not add this person.")); }
     finally { setSaving(false); }
   };
 
@@ -193,6 +213,37 @@ export default function WorkspacePage() {
                   </button>
                 )}
               </div>
+
+
+              {team && (
+                <section className="panel" style={{ padding: 20, display: "flex", flexDirection: "column", gap: 14 }} aria-label="People with access">
+                  <h2 className="t-title">People with access</h2>
+                  <ul style={{ listStyle: "none", margin: 0, padding: 0, display: "flex", flexDirection: "column", gap: 6 }}>
+                    {team.map(person => (
+                      <li key={person.id} className="t-small" style={{ display: "flex", justifyContent: "space-between", gap: 12 }}>
+                        <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{person.email}</span>
+                        <span className="muted">{person.role}</span>
+                      </li>
+                    ))}
+                  </ul>
+                  <form onSubmit={invite} style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "flex-end" }}>
+                    <div className="field" style={{ flex: "1 1 220px" }}>
+                      <label className="field-label" htmlFor="member-email">Email of a registered person</label>
+                      <input className="input" id="member-email" name="email" type="email" required placeholder="client@example.com" />
+                    </div>
+                    <div className="field">
+                      <label className="field-label" htmlFor="member-role">Role</label>
+                      <select className="input" id="member-role" name="role" defaultValue="client">
+                        <option value="client">Client</option>
+                        <option value="engineer">Engineer</option>
+                        <option value="reviewer">Reviewer</option>
+                      </select>
+                    </div>
+                    <button type="submit" className="btn btn-secondary" aria-busy={saving}><BusyLabel busy={saving} idle="Add person" working="Adding…" /></button>
+                  </form>
+                  {teamNote && <p role="status" className="t-small">{teamNote}</p>}
+                </section>
+              )}
 
               {addingProject && (
                 <form onSubmit={newProject} className="panel" style={{ padding: 20, display: "flex", flexDirection: "column", gap: 16 }}>
