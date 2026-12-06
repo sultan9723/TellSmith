@@ -62,7 +62,7 @@ const REQS: Req[] = [
   { id: "r8", title: "Leave wholesale accounts out of the hold", line: null, time: "11:30", missing: "You raised this at 11:30. Priya is answering now. Approve once she has said it." },
 ];
 
-type ReqState = { status: ReqStatus | "dropped"; approvedText?: string; flagged?: boolean; prev?: ReqStatus };
+type ReqState = { status: ReqStatus | "dropped"; approvedText?: string; withdrawnText?: string; flagged?: boolean; prev?: ReqStatus };
 const INITIAL: Record<string, ReqState> = {
   r1: { status: "approved", approvedText: "Dana Ortiz approved at 06:40" },
   r2: { status: "approved", approvedText: "Dana Ortiz approved at 06:52" },
@@ -142,6 +142,8 @@ export function DemoWorkspace({ still = false, ambient = false }: { still?: bool
   // `manual` is the visitor's own copy of the screen once they click anything.
   const [manual, setManual] = useState<View | null>(null);
   const [sample, setSample] = useState<"small" | "large">("large");
+  // Client view: hides engineer-only controls while the screen is shared.
+  const [presenting, setPresenting] = useState(false);
   const storyView = useMemo(() => viewFromStory(player.state), [player.state]);
   const view = showStill ? STILL_VIEW : manual ?? storyView;
   const driving = !showStill && manual === null;
@@ -200,6 +202,8 @@ export function DemoWorkspace({ still = false, ambient = false }: { still?: bool
   const summaryParts = [waitingN && `${waitingN} waiting for the client`, evidenceN && `${evidenceN} need${evidenceN === 1 ? "s" : ""} evidence`].filter(Boolean);
   const buildPhase = view.build.phase;
   const building = buildPhase === "compiling" || buildPhase === "testing";
+  // A passed build no longer matches scope once any requirement in it loses approval.
+  const buildOutdated = buildPhase === "passed" && left > 0;
   const readinessSummary = live.length === 0 ? "Requirements appear here as the call goes on."
     : canSend ? "Every requirement is approved by the client."
     : summaryParts.join(" · ") || "Listening for more requirements.";
@@ -241,6 +245,8 @@ export function DemoWorkspace({ still = false, ambient = false }: { still?: bool
 
   const mode: PlayerMode = !driving ? "manual" : player.done ? "done" : player.running ? "running" : "paused";
   const latestLineId = view.lines > 0 ? STORY_LINES[view.lines - 1].id : null;
+  // Call clock follows the transcript instead of a fixed time.
+  const clock = view.lines > 0 ? STORY_LINES[view.lines - 1].t : "00:00";
 
   // Screen-reader announcement for the moments that matter.
   const [verb, reqId] = driving ? player.label.split(" ") : ["", ""];
@@ -294,26 +300,27 @@ export function DemoWorkspace({ still = false, ambient = false }: { still?: bool
           <span className="sep" aria-hidden>/</span>
           <strong>Northwind Supply · Refund approvals</strong>
         </nav>
-        <span className="badge badge-outline"><span className="dot dot-live" />Live · <span className="tnum">12:48</span></span>
+        <span className="badge badge-outline"><span className="dot dot-live" />Sample call · <span className="tnum">{clock}</span></span>
         <div className="ws-top-actions">
-          {interactive && <PlayerControls mode={mode} onPlay={player.play} onPause={player.pause} onReplay={replay} onSkip={player.skip} />}
+          {interactive && !presenting && <PlayerControls mode={mode} onPlay={player.play} onPause={player.pause} onReplay={replay} onSkip={player.skip} />}
           <div style={{ display: "flex", alignItems: "center", gap: 4 }} aria-label="3 people on the call" role="img">
             <span className="avatar" title="Dana Ortiz">DO</span>
             <span className="avatar" title="Priya Shah">PS</span>
             <span className="avatar avatar-you" title="Sam Lee (you)">SL</span>
           </div>
-          <button type="button" className="btn btn-secondary btn-sm"><IconScreen />Show to client</button>
-          <Link href="/" className="btn btn-danger-outline btn-sm">Leave demo</Link>
+          <button type="button" className="btn btn-secondary btn-sm" aria-pressed={presenting} onClick={() => setPresenting(p => !p)}><IconScreen />{presenting ? "Exit client view" : "Show to client"}</button>
+          <Link href="/" className="btn btn-ghost btn-sm">Leave demo</Link>
         </div>
         {interactive && <ProgressLine fraction={player.total ? player.step / player.total : 0} />}
       </header>
       <p className="sr-only" role="status" aria-live="polite">{announcement}</p>
+      {presenting && <p className="notice notice-info" role="status" style={{ borderRadius: 0, flexShrink: 0, borderLeft: 0, borderRight: 0 }}>Client view. Engineer controls are hidden. Everything here is a sample drawn from this call.</p>}
 
       <main className="ws-cols">
         <section className="ws-col" aria-labelledby="demo-transcript">
           <div className="ws-col-head">
             <h2 className="ws-col-title" id="demo-transcript">Transcript</h2>
-            <span className="cap tnum">{view.lines} lines</span>
+            <span className="cap tnum">{view.lines} {view.lines === 1 ? "line" : "lines"}</span>
             <span className="cap" style={{ marginLeft: "auto", display: "inline-flex", alignItems: "center", gap: 6 }}><span className="dot dot-live" />Following live</span>
           </div>
           <div className="ws-col-body" ref={transcriptRef} style={{ paddingLeft: 12, paddingRight: 12 }}>
@@ -380,12 +387,13 @@ export function DemoWorkspace({ still = false, ambient = false }: { still?: bool
                         missing={r.missing}
                       >
                         {s.flagged && status !== "approved" && <p className="btn-hint" style={{ color: "var(--warning)" }}>Marked as needs work. Ask the client to say it again in their own words.</p>}
+                        {s.withdrawnText && status !== "approved" && <p className="btn-hint" role="status" style={{ color: "var(--warning)" }}>{s.withdrawnText}</p>}
                         {status !== "approved" ? (
-                          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                          <div style={{ display: presenting ? "none" : "flex", flexDirection: "column", gap: 6 }}>
                             <div className="card-actions">
                               <button type="button" className="btn btn-primary btn-sm" disabled={!line} aria-describedby={!line ? `why-${r.id}` : undefined}
                                 style={pressing ? { transform: "scale(0.95)", boxShadow: "0 0 0 4px var(--accent-subtle)", transition: "transform .15s, box-shadow .15s" } : { transition: "transform .15s, box-shadow .15s" }}
-                                onClick={() => setReq(r.id, { status: "approved", flagged: false, approvedText: "Approved on the call at 12:48" })}>
+                                onClick={() => setReq(r.id, { status: "approved", flagged: false, approvedText: `Approved on the call at ${clock}`, withdrawnText: undefined })}>
                                 {line ? <IconCheck /> : <IconLock />}Approve
                               </button>
                               <button type="button" className="btn btn-secondary btn-sm" onClick={() => setReq(r.id, { status: "evidence", flagged: true })}>Needs work</button>
@@ -397,7 +405,8 @@ export function DemoWorkspace({ still = false, ambient = false }: { still?: bool
                         ) : (
                           <div style={{ display: "flex", alignItems: "center", gap: 8 }} className="btn-hint">
                             <span>{s.approvedText}</span>
-                            <button type="button" className="btn btn-ghost btn-sm" style={{ marginLeft: "auto" }} onClick={() => setReq(r.id, { status: "locked" })}>Undo</button>
+                            {!presenting && <button type="button" className="btn btn-ghost btn-sm" style={{ marginLeft: "auto" }}
+                              onClick={() => setReq(r.id, { status: "proposed", approvedText: undefined, withdrawnText: `Client approval withdrawn at ${clock}. Confirm it with the client again before building.` })}>Withdraw approval</button>}
                           </div>
                         )}
                       </RequirementCard>
@@ -426,13 +435,13 @@ export function DemoWorkspace({ still = false, ambient = false }: { still?: bool
         </section>
 
         <section className="ws-col" aria-labelledby="demo-build">
-          <div className="ws-col-head"><h2 className="ws-col-title" id="demo-build">Build</h2></div>
+          <div className="ws-col-head"><h2 className="ws-col-title" id="demo-build">Build</h2><span className="badge badge-warning" style={{ marginLeft: "auto" }}>Preview · not live</span></div>
           <div className="ws-col-body" ref={buildRef} style={{ display: "flex", flexDirection: "column", gap: 24 }}>
             <Readiness
-              title={buildPhase === "passed" ? "Build passed" : canSend ? "Ready to build" : "Build readiness"} approved={approvedN} total={live.length} segments={segments}
+              title={buildOutdated ? "Build out of date" : buildPhase === "passed" ? "Build passed" : canSend ? "Ready to build" : "Build readiness"} approved={approvedN} total={live.length} segments={segments}
               summary={readinessSummary}
             >
-              <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 4 }}>
+              <div style={{ display: presenting ? "none" : "flex", flexDirection: "column", gap: 6, marginTop: 4 }}>
                 <button type="button" className="btn btn-primary btn-sm" disabled={!canSend || building || buildPhase === "passed"} onClick={sendToBuild}
                   style={{ alignSelf: "flex-start", transition: "transform .15s, box-shadow .15s", ...(buildPhase === "ready" ? { transform: "scale(0.95)", boxShadow: "0 0 0 4px var(--accent-subtle)" } : {}) }}
                   aria-describedby={!canSend ? "demo-send-hint" : undefined}>
@@ -445,6 +454,11 @@ export function DemoWorkspace({ still = false, ambient = false }: { still?: bool
                 )}
               </div>
             </Readiness>
+            {buildOutdated && (
+              <p role="alert" className="notice notice-error">
+                This build is out of date. {left} requirement{left === 1 ? " is" : "s are"} no longer approved. Rebuild after the client confirms {left === 1 ? "it" : "them"}.
+              </p>
+            )}
             <BuildRun phase={buildPhase} cases={view.build.cases} requirements={approvedN} />
             <div className="ws-divider" />
             <div className="ws-section" style={{ gap: 16 }}>

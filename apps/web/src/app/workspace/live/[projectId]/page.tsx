@@ -24,6 +24,23 @@ function createDeviceId(): string {
   throw new Error("Secure browser randomness is required to join a meeting.");
 }
 function snapshotSuggestedCriteria(task: DevelopmentTask): string[] { const body = task.requirement_snapshot.body; if (!body || typeof body !== "object" || Array.isArray(body)) return []; const values = (body as Record<string, unknown>).suggested_acceptance_criteria; return Array.isArray(values) ? values.filter((value): value is string => typeof value === "string") : []; }
+// Words too common in automation steps to tie a step to a quote.
+const STEP_STOPWORDS = new Set(["the", "and", "for", "with", "when", "from", "into", "that", "this", "then", "lead", "leads", "queue", "record", "action"]);
+/**
+ * The evidence quote that mentions a step's own words, or undefined if none does.
+ * Matches against the full transcript line (`context`), since a verified excerpt can be
+ * as short as "By region." while the line it came from names the regions.
+ */
+function evidenceForStep(evidence: ScopeItem["evidence"], label: string, context: (ev: ScopeItem["evidence"][number]) => string | undefined): ScopeItem["evidence"][number] | undefined {
+  const words = label.toLowerCase().split(/[^a-z0-9]+/).filter(w => w.length >= 3 && !STEP_STOPWORDS.has(w));
+  let best: ScopeItem["evidence"][number] | undefined; let bestScore = 0;
+  for (const ev of evidence) {
+    const text = `${ev.excerpt ?? ""} ${context(ev) ?? ""}`.toLowerCase();
+    const score = words.filter(w => text.includes(w)).length;
+    if (score > bestScore) { best = ev; bestScore = score; }
+  }
+  return best;
+}
 function snapshotApprovedScope(task: DevelopmentTask): string | null { const body = task.requirement_snapshot.body; if (!body || typeof body !== "object" || Array.isArray(body)) return null; const statement = (body as Record<string, unknown>).statement; return typeof statement === "string" && statement.trim() ? statement : null; }
 function formatAutomationRoute(rule: Record<string, unknown>): string { if (typeof rule.condition === "string" && typeof rule.action === "string") return `${rule.condition} → ${rule.action}`; return `${String(rule.region ?? "region")} → ${String(rule.queue ?? "route")}`; }
 function resolveAutomationSystem(spec: AutomationSpec, reference: unknown): Record<string, unknown> | undefined { if (typeof reference !== "string") return undefined; return spec.systems.find(system => typeof system.name === "string" && system.name.toLowerCase() === reference.toLowerCase()); }
@@ -710,28 +727,34 @@ export default function LiveWorkspace({ params }: { params: Promise<{ projectId:
     // would join the build next. They are not part of the compiled spec.
     for (const item of [...proposed, ...needsEvidence]) {
       const config = item.configuration ?? {};
-      const ev = item.evidence[0];
-      const line = ev?.line_id ? lineByLineId.get(ev.line_id) : undefined;
-      const common = {
-        state: "pending" as FlowStep["state"],
-        pendingLabel: item.status === "needs_evidence" ? "Needs evidence" : "Not approved", pendingTone: (item.status === "needs_evidence" ? "warning" : "neutral") as FlowStep["pendingTone"],
-        quote: ev?.excerpt ?? line?.text, from: line ? clock(line.occurred_at) : undefined,
-        onFrom: line ? () => focusLine(line.line_id) : undefined,
+      // One requirement can carry a whole automation with a quote per step. Show each
+      // step the quote that mentions it; never fall back to the item's first quote,
+      // which would attribute every step to the wrong line.
+      const commonFor = (label: string, detail?: string) => {
+        const ev = evidenceForStep(item.evidence, label, e => (e.line_id ? lineByLineId.get(e.line_id)?.text : undefined));
+        const line = ev?.line_id ? lineByLineId.get(ev.line_id) : undefined;
+        return {
+          state: "pending" as FlowStep["state"],
+          pendingLabel: item.status === "needs_evidence" ? "Needs evidence" : "Not approved", pendingTone: (item.status === "needs_evidence" ? "warning" : "neutral") as FlowStep["pendingTone"],
+          quote: ev ? ev.excerpt ?? line?.text : undefined, from: line ? clock(line.occurred_at) : undefined,
+          onFrom: line ? () => focusLine(line.line_id) : undefined,
+          detail: ev ? detail : [detail, `No quote in “${item.title}” mentions this step`].filter(Boolean).join(" · "),
+        };
       };
       const trig = config.trigger as Record<string, unknown> | undefined;
       if (trig && typeof trig === "object") {
         const what = String(trig.event ?? trig.type ?? "request");
-        trigger.push({ key: `${item.id}-t`, label: `When: ${humanize(what).toLowerCase()}`, detail: typeof config.name === "string" ? config.name : item.title, ...common });
+        { const label = `When: ${humanize(what).toLowerCase()}`; trigger.push({ key: `${item.id}-t`, label, ...commonFor(label, typeof config.name === "string" ? config.name : item.title) }); }
       }
       const required = Array.isArray(config.required_fields) ? config.required_fields.filter((f): f is string => typeof f === "string") : [];
-      required.forEach((name, i) => fields.push({ key: `${item.id}-fd${i}`, label: name, detail: "Required", ...common }));
+      required.forEach((name, i) => fields.push({ key: `${item.id}-fd${i}`, label: name, ...commonFor(name, "Required") }));
       const rules = Array.isArray(config.routing_rules) ? config.routing_rules as Record<string, unknown>[] : [];
-      rules.forEach((rule, i) => conditions.push({ key: `${item.id}-r${i}`, label: formatAutomationRoute(rule), ...common }));
+      rules.forEach((rule, i) => { const label = formatAutomationRoute(rule); conditions.push({ key: `${item.id}-r${i}`, label, ...commonFor(label) }); });
       const acts = Array.isArray(config.actions) ? config.actions as Record<string, unknown>[] : [];
-      acts.forEach((act, i) => actions.push({
-        key: `${item.id}-a${i}`, label: `${humanize(String(act.type ?? "action"))}${act.system ? ` · ${String(act.system)}` : ""}`,
-        detail: i === acts.length - 1 && typeof config.failure_behavior === "string" ? config.failure_behavior : undefined, ...common,
-      }));
+      acts.forEach((act, i) => {
+        const label = `${humanize(String(act.type ?? "action"))}${act.system ? ` · ${String(act.system)}` : ""}`;
+        actions.push({ key: `${item.id}-a${i}`, label, ...commonFor(label, i === acts.length - 1 && typeof config.failure_behavior === "string" ? config.failure_behavior : undefined) });
+      });
     }
     return { trigger, fields, conditions, actions: [{ key: "all", steps: actions }] };
   })();
@@ -749,7 +772,10 @@ export default function LiveWorkspace({ params }: { params: Promise<{ projectId:
   const scopeCount = scope.filter(item => item.status !== "rejected").length;
   const meetingDay = (row: LiveSession) => new Date(row.created_at).toLocaleDateString([], { month: "short", day: "numeric", year: "numeric" });
   const meetingLabel = (row: LiveSession) => {
-    const time = new Date(row.created_at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+    const minuteOf = (r: LiveSession) => new Date(r.created_at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+    // Two meetings started in the same minute would read identically; add seconds so they can be told apart.
+    const clash = sessions.some(other => other.id !== row.id && meetingDay(other) === meetingDay(row) && minuteOf(other) === minuteOf(row));
+    const time = clash ? new Date(row.created_at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit", second: "2-digit" }) : minuteOf(row);
     const counts = row.id === selected?.id ? ` · ${transcript.length} line${transcript.length === 1 ? "" : "s"} · ${scopeCount} requirement${scopeCount === 1 ? "" : "s"}` : "";
     return `${time}${counts} · ${STATUS_CHIP[row.status]}`;
   };

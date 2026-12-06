@@ -266,7 +266,7 @@ pre.code { margin: 0; padding: 12px; border-radius: 8px; background: var(--gray-
 /* ------------------------------------------------------------------
    Live workspace shell
 ------------------------------------------------------------------- */
-.ws { display: flex; flex-direction: column; height: 100vh; min-height: 640px; position: relative; background: var(--surface); }
+.ws { display: flex; flex-direction: column; height: 100dvh; min-height: 480px; position: relative; background: var(--surface); }
 .ws-top { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; min-height: 56px; padding: 8px 20px; border-bottom: 1px solid var(--gray-200); }
 .ws-crumbs { display: flex; align-items: center; gap: 8px; font-size: 13px; min-width: 0; }
 .ws-crumbs a { color: var(--gray-700); text-decoration: none; }

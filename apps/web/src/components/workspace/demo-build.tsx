@@ -81,7 +81,7 @@ function WorkflowPreview() {
     <motion.div id="demo-workflow" key="workflow" initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.35, delay: 0.2 }}
       style={{ display: "flex", flexDirection: "column", gap: 8, paddingTop: 12, borderTop: "1px solid var(--gray-200)" }}>
       <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-        <span style={{ fontSize: 13, fontWeight: 600 }}>Workflow built</span>
+        <span style={{ fontSize: 13, fontWeight: 600 }}>Planned workflow (preview)</span>
         <span className="badge badge-neutral" style={{ marginLeft: "auto" }}>n8n · Refund approvals</span>
       </div>
       <div style={{ borderRadius: 8, background: "var(--gray-50)", border: "1px solid var(--gray-200)", padding: 12,

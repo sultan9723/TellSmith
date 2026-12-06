@@ -31,6 +31,8 @@ export default function WorkspacePage() {
   const [loading, setLoading] = useState(true);
   const [projectsLoading, setProjectsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // The initial load failed: we do not know whether clients exist, so no empty state may claim there are none.
+  const [loadFailed, setLoadFailed] = useState(false);
   const [addingOrg, setAddingOrg] = useState(false);
   const [addingProject, setAddingProject] = useState(false);
   const [editing, setEditing] = useState<Project | null>(null);
@@ -43,19 +45,26 @@ export default function WorkspacePage() {
     finally { setProjectsLoading(false); }
   };
 
+  const loadWorkspace = async () => {
+    setError(null); setLoadFailed(false);
+    try {
+      setUser(await currentUser());
+      await refreshCsrf();
+      const result = await organizations();
+      setOrgs(result);
+      if (result[0]) await loadProjects(result[0]);
+    } catch (reason) {
+      if (reason instanceof ApiError && reason.status === 401) { router.replace("/login"); return; }
+      setLoadFailed(true);
+      setError(reason instanceof ApiError
+        ? `Couldn’t load your clients. The TellSmith server answered with an error (HTTP ${reason.status}).`
+        : "Couldn’t reach the TellSmith server, so your clients could not be loaded.");
+    } finally { setLoading(false); }
+  };
+
   useEffect(() => {
-    (async () => {
-      try {
-        setUser(await currentUser());
-        await refreshCsrf();
-        const result = await organizations();
-        setOrgs(result);
-        if (result[0]) await loadProjects(result[0]);
-      } catch (reason) {
-        if (reason instanceof ApiError && reason.status === 401) router.replace("/login");
-        else setError("Could not load your workspaces. Check your connection and refresh.");
-      } finally { setLoading(false); }
-    })();
+    void loadWorkspace();
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- run once on mount; router is stable
   }, [router]);
 
   const newOrg = async (event: FormEvent<HTMLFormElement>) => {
@@ -137,8 +146,9 @@ export default function WorkspacePage() {
               ))}
             </div>
           )}
-          {orgs.length === 0 && !addingOrg && <p className="t-small muted" style={{ padding: "0 10px" }}>No clients yet. Add the first company you’re working with.</p>}
-          {addingOrg ? (
+          {loadFailed && <p className="t-small muted" style={{ padding: "0 10px" }}>Clients could not be loaded.</p>}
+          {!loadFailed && orgs.length === 0 && !addingOrg && <p className="t-small muted" style={{ padding: "0 10px" }}>No clients yet. Add the first company you’re working with.</p>}
+          {loadFailed ? null : addingOrg ? (
             <form onSubmit={newOrg} className="stack" style={{ padding: "0 4px" }}>
               <div className="field">
                 <label className="field-label" htmlFor="org-name">Client name</label>
@@ -159,8 +169,13 @@ export default function WorkspacePage() {
 
         <main style={{ flex: "999 1 560px", minWidth: 0, display: "flex", flexDirection: "column", gap: 24 }}>
           {error && <ErrorNotice>{error}</ErrorNotice>}
+          {loadFailed && (
+            <div>
+              <button type="button" className="btn btn-secondary btn-sm" onClick={() => { setLoading(true); void loadWorkspace(); }}>Try again</button>
+            </div>
+          )}
 
-          {!active ? (
+          {loadFailed ? null : !active ? (
             <EmptyState icon={<IconPlus size={18} />} title="Add your first client"
               action={<button type="button" className="btn btn-primary" style={{ marginTop: 6 }} onClick={() => setAddingOrg(true)}>Add a client</button>}>
               Each client gets its own space for calls, requirements and approvals.
