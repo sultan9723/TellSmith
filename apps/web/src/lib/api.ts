@@ -56,6 +56,10 @@ export async function refreshCsrf(): Promise<void> { csrfToken = (await request<
 export async function logout(): Promise<void> { await request<void>("/auth/logout", { method: "POST" }, true); csrfToken = null; }
 export async function organizations(): Promise<Organization[]> { return request<Organization[]>("/organizations"); }
 export async function createOrganization(name: string, slug: string): Promise<Organization> { return request<Organization>("/organizations", { method: "POST", body: JSON.stringify({ name, slug }) }, true); }
+export type Member = { id: string; user_id: string; email: string; role: "owner" | "admin" | "engineer" | "reviewer" | "client"; created_at: string };
+export type MemberRole = Member["role"];
+export async function members(orgId: string): Promise<Member[]> { return request<Member[]>(`/organizations/${orgId}/members`); }
+export async function addMember(orgId: string, email: string, role: MemberRole): Promise<Member> { return request<Member>(`/organizations/${orgId}/members`, { method: "POST", body: JSON.stringify({ email, role }) }, true); }
 export async function projects(orgId: string): Promise<Project[]> { return request<Project[]>(`/organizations/${orgId}/projects`); }
 export async function createProject(orgId: string, name: string, slug: string, description: string): Promise<Project> { return request<Project>(`/organizations/${orgId}/projects`, { method: "POST", body: JSON.stringify({ name, slug, description: description || null }) }, true); }
 export async function updateProject(orgId: string, projectId: string, values: Partial<Pick<Project, "name" | "slug" | "description">>): Promise<Project> { return request<Project>(`/organizations/${orgId}/projects/${projectId}`, { method: "PATCH", body: JSON.stringify(values) }, true); }
